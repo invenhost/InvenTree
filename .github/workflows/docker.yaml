@@ -217,7 +217,7 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: |
-            inventree/inventree
+            invenhost/inventree
             ghcr.io/${{ github.repository }}
       - uses: depot/setup-action@91bc8495a33ebfc504ffc89e5674379ccf23c29c # v1
       - name: Push Docker Images
