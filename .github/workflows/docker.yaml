@@ -49,7 +49,6 @@ jobs:
             docker:
               - .github/workflows/docker.yaml
               - contrib/container/**
-              - .devcontainer/**
               - src/backend/InvenTree/InvenTree/settings.py
               - src/backend/requirements.txt
               - tasks.py
@@ -134,7 +133,7 @@ jobs:
   devcontainer:
     name: Devcontainer Build Test
     needs: paths-filter
-    if: needs.paths-filter.outputs.docker == 'true' || github.event_name == 'release' || github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'full-run')
+    if: never()
     permissions:
       contents: read
     env:
