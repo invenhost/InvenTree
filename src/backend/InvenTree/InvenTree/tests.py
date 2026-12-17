@@ -25,13 +25,14 @@ from django.utils import timezone
 
 import pint.errors
 import requests_mock
+from allauth.mfa.models import Authenticator
 from djmoney.contrib.exchange.exceptions import MissingRate
 from djmoney.contrib.exchange.models import Rate, convert_money
 from djmoney.money import Money
 from maintenance_mode.core import get_maintenance_mode, set_maintenance_mode
 from PIL import Image
 from rest_framework import serializers
-from sesame.utils import get_user
+from sesame.utils import get_token, get_user
 from stdimage.models import StdImageFieldFile
 
 import InvenTree.conversion
@@ -41,7 +42,7 @@ import InvenTree.helpers_model
 import InvenTree.tasks
 from common.currency import currency_codes
 from common.models import CustomUnit, InvenTreeSetting
-from common.settings import get_global_setting
+from common.settings import get_global_setting, set_global_setting
 from InvenTree import apps
 from InvenTree.helpers_mixin import ClassProviderMixin, ClassValidationMixin
 from InvenTree.sanitizer import sanitize_svg
@@ -701,7 +702,7 @@ class TestHelpers(TestCase):
         # Correct usage
         part = Part().image
         self.assertEqual(
-            helpers.getMediaUrl(StdImageFieldFile(part, part, 'xx/yy.png')),  # ty:ignore[too-many-positional-arguments]
+            helpers.getMediaUrl(StdImageFieldFile(part, part, 'xx/yy.png')),
             '/media/xx/yy.png',
         )
 
@@ -815,9 +816,53 @@ class TestHelpers(TestCase):
         # Both the validation-time and connection-time lookups must have happened.
         self.assertEqual(calls['n'], 2)
 
+    def test_unsafe_ip_ranges(self):
+        """Non-globally-routable and special-use addresses must be treated as unsafe."""
+        unsafe = [
+            '127.0.0.1',
+            '10.0.0.1',
+            '172.16.0.1',
+            '192.168.1.1',
+            '169.254.169.254',
+            '0.0.0.0',
+            # RFC 6598 shared address space (CGNAT / Tailscale / Alibaba Cloud metadata)
+            '100.64.0.1',
+            '100.100.100.200',
+            '100.127.255.255',
+            '::ffff:100.64.0.1',
+            # Multicast
+            '224.0.0.1',
+            # IPv6
+            '::1',
+            '::',
+            'fe80::1',
+            'fd00:ec2::254',
+            '::ffff:127.0.0.1',
+            # NAT64 embeddings of link-local / loopback (reported as global by Python)
+            '64:ff9b::a9fe:a9fe',
+            '64:ff9b::7f00:1',
+        ]
+
+        safe = ['8.8.8.8', '93.184.216.34', '100.63.255.255', '100.128.0.1']
+
+        for addr in unsafe:
+            with self.subTest(addr=addr):
+                self.assertTrue(InvenTree.helpers_model._is_unsafe_ip(addr))
+
+        for addr in safe:
+            with self.subTest(addr=addr):
+                self.assertFalse(InvenTree.helpers_model._is_unsafe_ip(addr))
+
+    def test_validate_url_cgnat_blocked(self):
+        """A URL resolving into 100.64.0.0/10 must be rejected by the SSRF validator."""
+        for addr in ['100.64.0.10', '100.100.100.200']:
+            with self.subTest(addr=addr):
+                with self.assertRaises(ValueError):
+                    InvenTree.helpers_model.validate_url_no_ssrf(f'http://{addr}/x.png')
+
     def test_model_mixin(self):
         """Test the getModelsWithMixin function."""
-        from InvenTree.models import InvenTreeBarcodeMixin
+        from generic.models.modelmixins import InvenTreeBarcodeMixin
 
         models = InvenTree.helpers_model.getModelsWithMixin(InvenTreeBarcodeMixin)
 
@@ -1523,8 +1568,23 @@ class TestSettings(InvenTreeTestCase):
         self.assertIsNone(version.inventree_identifier())
 
         # with env set
-        with in_env_context({'INVENTREE_ANNOUNCE_ID': 'True'}):
-            self.assertEqual(val, version.inventree_identifier())
+        for enabled in ['True', 'true', '1', 'yes']:
+            with in_env_context({'INVENTREE_ANNOUNCE_ID': enabled}):
+                self.assertEqual(val, version.inventree_identifier())
+
+        # "False-y" environment values must not announce the ID
+        for disabled in ['False', 'false', '0', 'no']:
+            with in_env_context({'INVENTREE_ANNOUNCE_ID': disabled}):
+                self.assertIsNone(version.inventree_identifier())
+
+        # Database setting (no environment override)
+        set_global_setting('INVENTREE_ANNOUNCE_ID', True)
+        self.assertEqual(val, version.inventree_identifier())
+        set_global_setting('INVENTREE_ANNOUNCE_ID', False)
+        self.assertIsNone(version.inventree_identifier())
+
+        # Override always returns the ID
+        self.assertEqual(val, version.inventree_identifier(override_announce=True))
 
 
 class TestInstanceName(InvenTreeTestCase):
@@ -1549,6 +1609,7 @@ class TestInstanceName(InvenTreeTestCase):
 
         # The site should also be changed
         site_obj = Site.objects.all().order_by('id').first()
+        assert site_obj is not None
         self.assertEqual(site_obj.name, 'Testing title')
 
     @override_settings(SITE_URL=None)
@@ -1568,6 +1629,7 @@ class TestInstanceName(InvenTreeTestCase):
             from django.contrib.sites.models import Site
 
             site_obj = Site.objects.all().order_by('id').first()
+            assert site_obj is not None
             self.assertEqual(site_obj.domain, 'http://127.1.2.3')
         except Exception:
             pass
@@ -1792,7 +1854,7 @@ class MagicLoginTest(InvenTreeTestCase):
         self.assertEqual(mail.outbox[0].subject, '[InvenTree] Log in to the app')
 
         # Check that the token is in the email
-        self.assertIn('http://testserver/api/email/login/', mail.outbox[0].body)
+        self.assertIn(f'{settings.SITE_URL}/api/email/login/', mail.outbox[0].body)
         token = mail.outbox[0].body.split('/')[-1].split('\n')[0][8:]
         self.assertEqual(get_user(token), self.user)
 
@@ -1817,6 +1879,113 @@ class MagicLoginTest(InvenTreeTestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.data, {'status': 'ok'})
         self.assertEqual(len(mail.outbox), 0)
+
+    def test_forged_host_header(self):
+        """Emailed login and password reset links must not use the request Host header.
+
+        With a permissive ALLOWED_HOSTS, an anonymous user could otherwise send a
+        forged Host and have the token mailed inside a link to their own server.
+        """
+        self.client.logout()
+        site_url = 'https://inventree.example.com'
+        requests = [
+            (reverse('sesame-generate'), '/api/email/login/?sesame='),
+            ('/api/auth/v1/auth/password/request', '/web/set-password?key='),
+        ]
+
+        # CustomAccountAdapter only sends mail if EMAIL_HOST is configured
+        with self.settings(
+            ALLOWED_HOSTS=['*'],
+            SITE_URL=site_url,
+            EMAIL_HOST='localhost',
+            TESTING_BYPASS_MAILCHECK=True,
+        ):
+            for url, path in requests:
+                mail.outbox.clear()
+                resp = self.client.post(
+                    url,
+                    {'email': self.user.email},
+                    content_type='application/json',
+                    HTTP_HOST='attacker.example',
+                )
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(len(mail.outbox), 1)
+
+                body = mail.outbox[0].body
+                self.assertIn(site_url + path, body)
+                self.assertNotIn('attacker.example', body)
+
+    @override_settings(MAGIC_LINK_ENABLED=True)
+    def test_mfa_user_rejected(self):
+        """Test that a magic login link is rejected for MFA-enabled users."""
+
+        def magic_login():
+            self.client.logout()
+            mail.outbox.clear()
+            self.client.post(reverse('sesame-generate'), {'email': self.user.email})
+            token = mail.outbox[0].body.split('/')[-1].split('\n')[0][8:]
+            return self.client.get(reverse('sesame-login') + '?sesame=' + token)
+
+        # default works
+        resp = magic_login()
+        self.assertTrue(resp.wsgi_request.user.is_authenticated)
+
+        # now enroll the user in MFA
+        Authenticator.objects.create(
+            user=self.user,
+            type=Authenticator.Type.TOTP,
+            data={'secret': 'JBSWY3DPEHPK3PXP'},
+        )
+        resp = magic_login()
+        self.assertFalse(resp.wsgi_request.user.is_authenticated)
+        self.assertIn(self.client.get(reverse('api-user-me')).status_code, (401, 403))
+
+    def test_failed_password_login(self):
+        """A failed username/password login must not raise an exception."""
+        from django.contrib.auth import authenticate
+        from django.contrib.auth.signals import user_login_failed
+
+        failed = []
+
+        def on_failed(sender, credentials, **kwargs):
+            failed.append(credentials.get('username'))
+
+        user_login_failed.connect(on_failed)
+
+        try:
+            for username, password in [
+                (self.username, 'wrong-password'),
+                ('no-such-user', 'any-password'),
+            ]:
+                with self.subTest(username=username):
+                    self.assertIsNone(
+                        authenticate(None, username=username, password=password)
+                    )
+        finally:
+            user_login_failed.disconnect(on_failed)
+
+        self.assertEqual(failed, [self.username, 'no-such-user'])
+
+        # Correct credentials still authenticate
+        self.assertEqual(
+            authenticate(None, username=self.username, password=self.password),
+            self.user,
+        )
+
+        # A failed login through the client is a normal failure, not an exception
+        self.client.logout()
+        self.assertFalse(
+            self.client.login(username=self.username, password='wrong-password')
+        )
+
+    def test_backend_token_login(self):
+        """The magic login backend still authenticates a valid sesame token."""
+        from django.contrib.auth import authenticate
+
+        token = get_token(self.user)
+
+        self.assertEqual(authenticate(None, sesame=token), self.user)
+        self.assertIsNone(authenticate(None, sesame='not-a-valid-token'))
 
 
 class MaintenanceModeTest(InvenTreeTestCase):
@@ -1897,7 +2066,7 @@ class ClassValidationMixinTest(TestCase):
     def test_valid_class(self):
         """Test that a valid class passes the validation."""
 
-        class TestClass(self.BaseTestClass):
+        class TestClass(self.BaseTestClass):  # ty: ignore[unsupported-base]
             """A valid class that inherits from BaseTestClass."""
 
             NAME = 'Test'
@@ -1913,7 +2082,7 @@ class ClassValidationMixinTest(TestCase):
     def test_invalid_class(self):
         """Test that an invalid class fails the validation."""
 
-        class TestClass1(self.BaseTestClass):
+        class TestClass1(self.BaseTestClass):  # ty: ignore[unsupported-base]
             """A bad class that inherits from BaseTestClass."""
 
         with self.assertRaisesRegex(
@@ -1922,7 +2091,7 @@ class ClassValidationMixinTest(TestCase):
         ):
             TestClass1.validate()
 
-        class TestClass2(self.BaseTestClass):
+        class TestClass2(self.BaseTestClass):  # ty: ignore[unsupported-base]
             """A bad class that inherits from BaseTestClass."""
 
             NAME = 'Test'

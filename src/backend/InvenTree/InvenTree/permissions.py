@@ -211,7 +211,25 @@ class ModelPermission(permissions.DjangoModelPermissions):
     """Custom ModelPermission implementation which provides cached lookup of queryset.
 
     This is entirely for optimization purposes.
+
+    If the view explicitly declares a 'role_required' attribute (and is protected
+    by RolePermission), the Django model permission check is skipped, and the
+    declared role is authoritative. This is required for "action" endpoints
+    (e.g. stock adjustments, order state transitions) which are implemented
+    as POST requests, but perform 'change' (or 'delete') operations. Otherwise,
+    the default mapping (POST -> add_<model>) would require the wrong permission.
     """
+
+    def has_permission(self, request, view):
+        """Check model permissions, deferring to RolePermission where a role is declared."""
+        if getattr(view, 'role_required', None) and any(
+            isinstance(pc, type) and issubclass(pc, RolePermission)
+            for pc in getattr(view, 'permission_classes', [])
+        ):
+            user = getattr(request, 'user', None)
+            return bool(user and user.is_authenticated)
+
+        return super().has_permission(request, view)
 
     def _queryset(self, view):
         """Return the queryset associated with this view, with caching.
@@ -367,6 +385,10 @@ class IsSuperuserOrReadOnlyOrScope(OASTokenMixin, permissions.IsAdminUser):
 class IsAuthenticatedOrReadScope(OASTokenMixin, permissions.IsAuthenticated):
     """Allows access only to authenticated users or read / write scope tokens."""
 
+    # Any authenticated user may access the endpoint, regardless of model permissions
+    # (see InvenTreeMetadata.determine_metadata)
+    allows_any_authenticated_user = True
+
     def get_required_alternate_scopes(self, request, view):
         """Return the required scopes for the current request."""
         return map_scope(
@@ -382,6 +404,10 @@ class IsAuthenticatedNotOAuth2(OASTokenMixin, permissions.IsAuthenticated):
     Used for endpoints which issue or manage credentials (e.g. API tokens):
     a scoped OAuth2 token must not be able to obtain an unscoped credential.
     """
+
+    # Any authenticated user may access the endpoint, regardless of model permissions
+    # (see InvenTreeMetadata.determine_metadata)
+    allows_any_authenticated_user = True
 
     def get_required_alternate_scopes(self, request, view):
         """No scope grants access to this endpoint."""
@@ -550,7 +576,18 @@ class ContentTypePermission(OASTokenMixin, permissions.BasePermission):
             return obj.check_permission(permission, request.user)
 
         if model_class := obj.__class__:
+            table_name = f'{model_class._meta.app_label}_{model_class._meta.model_name}'
+
+            if table_name in users.ruleset.get_ruleset_ignore():
+                # Ignore-listed models have no RuleSet permissions of their own,
+                # so check_user_permission() would grant access to every active user.
+                # Without an explicit check_permission() on the model, fail safe:
+                # allow read access only, and restrict writes to staff users.
+                return permission == 'view' or bool(
+                    request.user.is_staff or request.user.is_superuser
+                )
+
             return users.permissions.check_user_permission(
-                request.user, model_class, 'change'
+                request.user, model_class, permission
             )
         return False

@@ -1,6 +1,6 @@
 """Provides a JSON API for the Part app."""
 
-from django.db.models import Count, F, Q
+from django.db.models import Count, Exists, F, OuterRef, Q
 from django.urls import include, path
 from django.utils.translation import gettext_lazy as _
 
@@ -16,6 +16,7 @@ import common.filters
 import common.serializers
 import part.tasks as part_tasks
 from data_exporter.mixins import DataExportViewMixin
+from generic.search import search_provider
 from InvenTree.api import (
     BulkDeleteMixin,
     BulkUpdateMixin,
@@ -218,6 +219,7 @@ class CategoryOutputOption(OutputConfiguration):
     OPTIONS = [InvenTreeOutputOption(flag='path_detail')]
 
 
+@search_provider(ref_names=['partcategory'])
 class CategoryList(
     CategoryMixin,
     BulkUpdateMixin,
@@ -455,6 +457,10 @@ class PartThumbs(ListAPI):
     queryset = Part.objects.all()
     serializer_class = part_serializers.PartThumbSerializer
 
+    # PartThumbSerializer is not a ModelSerializer,
+    # so the required role must be specified explicitly
+    role_required = 'part'
+
     def get_queryset(self):
         """Return a queryset which excludes any parts without images."""
         queryset = super().get_queryset()
@@ -536,10 +542,16 @@ class PartSerialNumberDetail(RetrieveAPI):
 
 
 class PartCopyBOM(CreateAPI):
-    """API endpoint for duplicating a BOM."""
+    """API endpoint for duplicating a BOM.
+
+    Requires the 'bom.add' permission.
+    If existing BOM items are to be removed, 'bom.delete' is also required
+    (this is enforced by the serializer).
+    """
 
     queryset = Part.objects.all()
     serializer_class = part_serializers.PartCopyBOMSerializer
+    role_required = 'bom'
 
     def get_serializer_context(self):
         """Add custom information to the serializer context for this endpoint."""
@@ -1025,6 +1037,7 @@ class PartOutputOptions(OutputConfiguration):
     ]
 
 
+@search_provider(ref_names=['part'])
 class PartList(
     PartMixin,
     BulkUpdateMixin,
@@ -1205,6 +1218,7 @@ class PartStocktakeGenerate(CreateAPI):
 
     queryset = PartStocktake.objects.all()
     serializer_class = part_serializers.PartStocktakeGenerateSerializer
+    role_required = 'part.add'
 
     def post(self, request, *args, **kwargs):
         """Perform stocktake generation on POST request."""
@@ -1335,6 +1349,19 @@ class BomFilter(FilterSet):
             return queryset.exclude(q_a | q_b)
 
         return queryset.filter(q_a | q_b).distinct()
+
+    has_substitutes = rest_filters.BooleanFilter(
+        label=_('Has Substitutes'), method='filter_has_substitutes'
+    )
+
+    def filter_has_substitutes(self, queryset, name, value):
+        """Filter the queryset based on whether the BOM item has any substitute parts."""
+        q = Exists(BomItemSubstitute.objects.filter(bom_item=OuterRef('pk')))
+
+        if str2bool(value):
+            return queryset.filter(q)
+
+        return queryset.exclude(q)
 
     part = rest_filters.ModelChoiceFilter(
         queryset=Part.objects.all(), method='filter_part', label=_('Part')
@@ -1482,6 +1509,7 @@ class BomItemValidate(UpdateAPI):
 
     queryset = BomItem.objects.all()
     serializer_class = BomItemValidationSerializer
+    role_required = 'bom.change'
 
     def update(self, request, *args, **kwargs):
         """Perform update request."""

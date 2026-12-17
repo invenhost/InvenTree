@@ -1,6 +1,7 @@
 """Unit tests for the 'users' app."""
 
 import datetime
+import os
 from unittest import mock
 
 from django.apps import apps
@@ -350,6 +351,7 @@ class OwnerModelTest(InvenTreeTestCase):
         raw_token = response['token']
         self.assertTrue(raw_token.startswith('inv-2-'))
         token = ApiToken.get_from_string(raw_token)
+        assert token is not None
         self.assertTrue(token.validate(raw_token))
 
         # test user is associated with token
@@ -399,10 +401,17 @@ class MFALoginTest(InvenTreeAPITestCase):
         self._helper_meta_val(response)
 
         # Add MFA - trying in a limited loop in case of timing issues
-        rc_code = get_codes(user=self.user)[1][0]
+        rc_codes = get_codes(user=self.user)[1]
 
         # There must be a TOTP device now - success
         self.get(reverse('browser:mfa:manage_totp'), expected_code=200)
+        response = self.get(reverse('api-token'), expected_code=401)
+        self.assertEqual(response.data['id'], 'reauthentication_required')
+        self.post(
+            reverse('browser:mfa:reauthenticate'),
+            {'code': rc_codes[0]},
+            expected_code=200,
+        )
         self.get(reverse('api-token'), expected_code=200)
 
         # Login with MFA enabled but not provided
@@ -419,10 +428,19 @@ class MFALoginTest(InvenTreeAPITestCase):
         self.get(reverse('api-token'), expected_code=401)
         # Complete MFA (with recovery code to avoid timing issues)
         self.post(
-            reverse('browser:mfa:authenticate'), {'code': rc_code}, expected_code=401
+            reverse('browser:mfa:authenticate'),
+            {'code': rc_codes[1]},
+            expected_code=401,
         )
         self.post(reverse('browser:mfa:trust'), {'trust': False}, expected_code=200)
         # and run through trust
+        response = self.get(reverse('api-token'), expected_code=401)
+        self.assertEqual(response.data['id'], 'reauthentication_required')
+        self.post(
+            reverse('browser:mfa:reauthenticate'),
+            {'code': rc_codes[2]},
+            expected_code=200,
+        )
         self.get(reverse('api-token'), expected_code=200)
 
         # Login with MFA enabled and provided - but incorrect pwd
@@ -450,6 +468,86 @@ class MFALoginTest(InvenTreeAPITestCase):
 
 class AdminTest(AdminTestCase):
     """Tests for the admin interface integration."""
+
+    def test_user_admin_superuser_target(self):
+        """A non-superuser staff user cannot modify a superuser via the admin interface."""
+        from django.contrib.auth import get_user_model
+
+        user_model = get_user_model()
+
+        target = user_model.objects.create_user(
+            username='root_user',
+            email='root@example.org',
+            password='root-password-123',
+            is_superuser=True,
+            is_staff=True,
+        )
+        regular = user_model.objects.create_user(
+            username='regular_user', email='regular@example.org', password='pw-123456'
+        )
+
+        # Downgrade the test user to "staff + admin role"
+        self.user.is_superuser = False
+        self.user.save()
+
+        for role in ['admin.view', 'admin.change', 'admin.delete']:
+            self.assignRole(role)
+
+        def url(name, user):
+            return reverse(f'admin:auth_user_{name}', args=[user.pk])
+
+        # Control: the regular user can be edited, including the password form
+        self.assertEqual(self.client.get(url('change', regular)).status_code, 200)
+        self.assertEqual(
+            self.client.get(url('password_change', regular)).status_code, 200
+        )
+
+        # Superuser account: the change form is read-only
+        response = self.client.post(
+            url('change', target),
+            {
+                'username': 'root_user',
+                'email': 'attacker@example.org',
+                'is_active': 'on',
+                'date_joined_0': '2020-01-01',
+                'date_joined_1': '00:00:00',
+            },
+        )
+        self.assertEqual(response.status_code, 403)
+
+        # The admin "set password" form is not available
+        self.assertEqual(
+            self.client.get(url('password_change', target)).status_code, 403
+        )
+
+        response = self.client.post(
+            url('password_change', target),
+            {'password1': 'Hijacked-pw-987!', 'password2': 'Hijacked-pw-987!'},
+        )
+        self.assertEqual(response.status_code, 403)
+
+        # Cannot delete the account
+        self.assertEqual(self.client.get(url('delete', target)).status_code, 403)
+        self.assertEqual(
+            self.client.post(url('delete', target), {'post': 'yes'}).status_code, 403
+        )
+
+        # Bulk delete action is refused if it includes a superuser account
+        response = self.client.post(
+            reverse('admin:auth_user_changelist'),
+            {
+                'action': 'delete_selected',
+                '_selected_action': [target.pk, regular.pk],
+                'post': 'yes',
+            },
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(user_model.objects.filter(pk=regular.pk).exists())
+
+        target.refresh_from_db()
+        self.assertEqual(target.email, 'root@example.org')
+        self.assertTrue(target.check_password('root-password-123'))
+        self.assertTrue(target.is_active)
 
     def test_admin(self):
         """Test the admin URL."""
@@ -609,6 +707,40 @@ class AdminTest(AdminTestCase):
 class UserProfileTest(InvenTreeAPITestCase):
     """Tests for the user profile API endpoints."""
 
+    def test_regional_locale(self):
+        """Profile locale overrides and clearing do not change UI language."""
+        from common.settings import set_global_setting
+
+        set_global_setting('REGIONAL_LOCALE', 'en-NL')
+        url = reverse('api-user-profile')
+        response = self.patch(url, {'language': 'en', 'regional_locale': 'de_DE'})
+        self.assertEqual(response.data['regional_locale'], 'de-DE')
+        self.assertEqual(response.data['regional_locale_info']['code'], 'de-DE')
+        self.assertEqual(response.data['language'], 'en')
+        self.user.profile.refresh_from_db()
+        self.assertEqual(self.user.profile.regional_locale, 'de-DE')
+
+        for value in ['xx-ZZ', 'en-US-u-ca-buddhist']:
+            response = self.patch(url, {'regional_locale': value}, expected_code=400)
+            self.assertIn('regional_locale', response.data)
+
+        for value in ['', None]:
+            response = self.patch(url, {'regional_locale': value})
+            self.assertFalse(response.data['regional_locale'])
+            self.assertEqual(response.data['regional_locale_info']['code'], 'en-NL')
+            self.assertEqual(response.data['language'], 'en')
+
+        metadata = self.options(url).data['actions']['GET']['regional_locale']
+        self.assertNotIn('choices', metadata)
+
+        type(self.user.profile).objects.filter(user=self.user).update(
+            regional_locale='invalid'
+        )
+        response = self.get(reverse('api-user-me'))
+        self.assertEqual(
+            response.data['profile']['regional_locale_info']['code'], 'en-NL'
+        )
+
     def test_profile_retrieve(self):
         """Test retrieving the user profile."""
         response = self.client.get(reverse('api-user-profile'))
@@ -747,3 +879,54 @@ class UserProfileMetadataPermissionTests(InvenTreeAPITestCase):
         url = self._metadata_url(self.other_user.profile.pk)
         self.get(url, expected_code=403)
         self.patch(url, {'metadata': {'x': 1}}, expected_code=403)
+
+
+class MfaEnforcedTest(TestCase):
+    """Tests for the mfa_enforced helper function."""
+
+    def test_setting(self):
+        """MFA enforcement follows the LOGIN_ENFORCE_MFA global setting."""
+        from users.authentication import mfa_enforced
+
+        with self.settings(MFA_ENABLED=True), mock.patch.dict('os.environ', {}):
+            # Ensure the environment variable is not set (restored after the block)
+            os.environ.pop('INVENTREE_LOGIN_ENFORCE_MFA', None)
+
+            set_global_setting('LOGIN_ENFORCE_MFA', False)
+            self.assertFalse(mfa_enforced())
+
+            set_global_setting('LOGIN_ENFORCE_MFA', True)
+            self.assertTrue(mfa_enforced())
+
+            set_global_setting('LOGIN_ENFORCE_MFA', False)
+
+        # Never enforced if MFA support is disabled on the server
+        with (
+            self.settings(MFA_ENABLED=False),
+            mock.patch.dict('os.environ', {'INVENTREE_LOGIN_ENFORCE_MFA': 'True'}),
+        ):
+            self.assertFalse(mfa_enforced())
+
+    def test_environment(self):
+        """The environment variable overrides the setting, and is parsed as a boolean."""
+        from users.authentication import mfa_enforced
+
+        set_global_setting('LOGIN_ENFORCE_MFA', False)
+
+        with self.settings(MFA_ENABLED=True):
+            for value in ['True', 'true', '1', 'yes']:
+                with mock.patch.dict(
+                    'os.environ', {'INVENTREE_LOGIN_ENFORCE_MFA': value}
+                ):
+                    self.assertTrue(mfa_enforced(), value)
+
+            # "False-y" values must not enforce MFA
+            set_global_setting('LOGIN_ENFORCE_MFA', True)
+
+            for value in ['False', 'false', '0', 'no']:
+                with mock.patch.dict(
+                    'os.environ', {'INVENTREE_LOGIN_ENFORCE_MFA': value}
+                ):
+                    self.assertFalse(mfa_enforced(), value)
+
+        set_global_setting('LOGIN_ENFORCE_MFA', False)

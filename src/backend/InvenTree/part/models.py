@@ -34,7 +34,6 @@ import company.models
 import InvenTree.conversion
 import InvenTree.fields
 import InvenTree.helpers
-import InvenTree.models
 import InvenTree.ready
 import InvenTree.tasks
 import part.helpers as part_helpers
@@ -46,6 +45,20 @@ from build import models as BuildModels
 from build.status_codes import BuildStatusGroups
 from common.icons import validate_icon
 from common.settings import get_global_setting
+from generic.models.base import InvenTreeMetadataModel, InvenTreeTree
+from generic.models.modelmixins import (
+    InvenTreeAttachmentMixin,
+    InvenTreeAuditMixin,
+    InvenTreeBarcodeMixin,
+    InvenTreeImageMixin,
+    InvenTreeLockableMixin,
+    InvenTreeMetadataMixin,
+    InvenTreeNoteMixin,
+    InvenTreeParameterMixin,
+    InvenTreePathStringMixin,
+    InvenTreePluginValidationMixin,
+    InvenTreeTagsMixin,
+)
 from InvenTree import helpers, validators
 from InvenTree.exceptions import log_error
 from InvenTree.fields import InvenTreeURLField
@@ -62,12 +75,12 @@ logger = structlog.get_logger('inventree')
 
 
 class PartCategory(
-    InvenTree.models.InvenTreeAuditMixin,
-    InvenTree.models.PluginValidationMixin,
-    InvenTree.models.InvenTreeParameterMixin,
-    InvenTree.models.MetadataMixin,
-    InvenTree.models.PathStringMixin,
-    InvenTree.models.InvenTreeTree,
+    InvenTreeAuditMixin,
+    InvenTreePluginValidationMixin,
+    InvenTreeParameterMixin,
+    InvenTreeMetadataMixin,
+    InvenTreePathStringMixin,
+    InvenTreeTree,
 ):
     """PartCategory provides hierarchical organization of Part objects.
 
@@ -348,7 +361,7 @@ def rename_part_image(instance, filename):
     return os.path.join(base, fname)
 
 
-class PartCategoryParameterTemplate(InvenTree.models.InvenTreeMetadataModel):
+class PartCategoryParameterTemplate(InvenTreeMetadataModel):
     """A PartCategoryParameterTemplate creates a unique relationship between a PartCategory and a ParameterTemplate.
 
     Multiple ParameterTemplate instances can be associated to a PartCategory to drive a default list of parameter templates attached to a Part instance upon creation.
@@ -462,17 +475,18 @@ class PartReportContext(report.mixins.BaseReportContext, TypedDict):
 
 @cleanup.ignore
 class Part(
-    InvenTree.models.InvenTreeAuditMixin,
-    InvenTree.models.PluginValidationMixin,
-    InvenTree.models.InvenTreeParameterMixin,
-    InvenTree.models.InvenTreeAttachmentMixin,
-    InvenTree.models.InvenTreeBarcodeMixin,
-    InvenTree.models.InvenTreeNoteMixin,
-    InvenTree.models.InvenTreeTagsMixin,
+    InvenTreeLockableMixin,
+    InvenTreeAuditMixin,
+    InvenTreePluginValidationMixin,
+    InvenTreeParameterMixin,
+    InvenTreeAttachmentMixin,
+    InvenTreeBarcodeMixin,
+    InvenTreeNoteMixin,
+    InvenTreeTagsMixin,
     report.mixins.InvenTreeReportMixin,
-    InvenTree.models.InvenTreeImageMixin,
-    InvenTree.models.MetadataMixin,
-    InvenTree.models.InvenTreeTree,
+    InvenTreeImageMixin,
+    InvenTreeMetadataMixin,
+    InvenTreeTree,
 ):
     """The Part object represents an abstract part, the 'concept' of an actual entity.
 
@@ -584,25 +598,34 @@ class Part(
             'test_templates': self.getTestTemplateMap(),
         }
 
-    def check_parameter_delete(self, parameter):
-        """Custom delete check for Parameter instances associated with this Part."""
-        if self.locked and get_global_setting('PART_ENABLE_LOCKING'):
-            raise ValidationError(_('Cannot delete parameters of a locked part'))
-
-    def check_parameter_save(self, parameter):
-        """Custom save check for Parameter instances associated with this Part."""
-        if self.locked and get_global_setting('PART_ENABLE_LOCKING'):
-            raise ValidationError(_('Cannot modify parameters of a locked part'))
+    def check_locked(self, db: bool = False) -> bool:
+        """Check if this part is 'locked' (and part locking is enabled)."""
+        instance = (self.get_db_instance() if db else None) or self
+        return bool(instance.locked and get_global_setting('PART_ENABLE_LOCKING'))
 
     def delete(self, **kwargs):
         """Custom delete method for the Part model.
 
+        Raises:
+            ValidationError: If the part cannot be deleted (see check_delete)
+        """
+        self.check_delete()
+
+        super().delete()
+
+    def check_delete(self):
+        """Check whether this Part can be deleted.
+
         Prevents deletion of a Part if any of the following conditions are met:
 
+        - The part is locked
         - The part is still active
         - The part is used in a BOM for a different part.
+
+        Raises:
+            ValidationError: If the part cannot be deleted
         """
-        if self.locked and get_global_setting('PART_ENABLE_LOCKING'):
+        if self.check_locked():
             raise ValidationError(_('Cannot delete this part as it is locked'))
 
         if self.active:
@@ -613,8 +636,6 @@ class Part(
                 raise ValidationError(
                     _('Cannot delete this part as it is used in an assembly')
                 )
-
-        super().delete()
 
     def save(self, *args, **kwargs):
         """Overrides the save function for the Part model.
@@ -788,13 +809,31 @@ class Part(
                     log_error('validate_part_ipn', plugin=plugin.slug)
 
         # If we get to here, none of the plugins have raised an error
-        pattern = get_global_setting('PART_IPN_REGEX', '', create=False).strip()
+        pattern = str(
+            get_global_setting('PART_IPN_REGEX', '', create=False) or ''
+        ).strip()
 
-        if pattern:
-            match = re.search(pattern, self.IPN)
+        # Blank IPN values are permitted, and are not checked against the pattern
+        if not pattern or not self.IPN:
+            return
 
-            if match is None:
-                raise ValidationError(_(f'IPN must match regex pattern {pattern}'))
+        try:
+            match = re.search(pattern, str(self.IPN))
+        except re.error:
+            # A malformed pattern may already be stored (e.g. from before validation was added)
+            log_error('validate_ipn')
+            raise ValidationError({
+                'IPN': _(
+                    'The IPN regex pattern configured in system settings is invalid'
+                )
+            })
+
+        if match is None:
+            raise ValidationError({
+                'IPN': _('IPN must match regex pattern {pattern}').format(
+                    pattern=pattern
+                )
+            })
 
     def validate_revision(self):
         """Check the 'revision' and 'revision_of' fields."""
@@ -871,7 +910,8 @@ class Part(
             # First, throw the serial number against each of the loaded validation plugins
             for plugin in registry.with_mixin(PluginMixinEnum.VALIDATION):
                 # Run the serial number through each custom validator
-                # If the plugin returns 'True' we will skip any subsequent validation
+                # If the plugin returns 'True' we skip any subsequent *plugins*,
+                # but the uniqueness check (below) is still performed
 
                 try:
                     result = False
@@ -889,7 +929,7 @@ class Part(
                             result = plugin.validate_serial_number(serial, self)
 
                     if result is True:
-                        return True
+                        break
                 except ValidationError as exc:
                     if raise_error:
                         # Re-throw the error
@@ -900,7 +940,7 @@ class Part(
                     log_error('validate_serial_number', plugin=plugin.slug)
 
         """
-        If we are here, none of the loaded plugins (if any) threw an error or exited early
+        If we are here, none of the loaded plugins (if any) threw an error
 
         Now, we run the "default" serial number validation routine,
         which checks that the serial number is not duplicated
@@ -2737,7 +2777,7 @@ class PartCategoryStar(models.Model):
     )
 
 
-class PartTestTemplate(InvenTree.models.InvenTreeMetadataModel):
+class PartTestTemplate(InvenTreeMetadataModel):
     """A PartTestTemplate defines a 'template' for a test which is required to be run against a StockItem (an instance of the Part).
 
     The test template applies "recursively" to part variants, allowing tests to be
@@ -2902,11 +2942,7 @@ class PartTestTemplate(InvenTree.models.InvenTreeMetadataModel):
         return [x.strip() for x in self.choices.split(',') if x.strip()]
 
 
-class BomItem(
-    InvenTree.models.InvenTreeAuditMixin,
-    InvenTree.models.MetadataMixin,
-    InvenTree.models.InvenTreeModel,
-):
+class BomItem(InvenTreeAuditMixin, InvenTreeMetadataModel):
     """A BomItem links a part to its component items.
 
     A part can have a BOM (bill of materials) which defines
@@ -3163,13 +3199,13 @@ class BomItem(
         if not get_global_setting('PART_ENABLE_LOCKING'):
             return
 
-        if assembly.locked:
+        if assembly.check_locked():
             raise ValidationError(_('BOM item cannot be modified - assembly is locked'))
 
         # If this BOM item is inherited, check all variants of the assembly
         if self.inherited:
             for part in assembly.get_descendants(include_self=False):
-                if part.locked:
+                if part.check_locked():
                     raise ValidationError(
                         _('BOM item cannot be modified - variant assembly is locked')
                     )
@@ -3504,11 +3540,14 @@ class BomItem(
 
         return int(Decimal(available_stock) / n)
 
-    def get_required_quantity(self, build_quantity: Decimal | float | int) -> Decimal:
+    def get_required_quantity(
+        self, build_quantity: Decimal | float | int, include_setup: bool = True
+    ) -> Decimal:
         """Calculate the required part quantity, based on the supplied build_quantity.
 
         Arguments:
             build_quantity: Number of assemblies to build (converted to Decimal)
+            include_setup: If False, the setup quantity is not added to the requirement
 
         Returns:
             Production quantity required for this component
@@ -3535,7 +3574,7 @@ class BomItem(
                 log_error('bom_item.get_required_quantity')
 
         # Account for setup quantity
-        if self.setup_quantity > 0:
+        if include_setup and self.setup_quantity > 0:
             try:
                 setup_quantity = Decimal(self.setup_quantity)
                 required += setup_quantity
@@ -3595,9 +3634,7 @@ def update_pricing_after_delete(sender, instance, **kwargs):
             pass
 
 
-class BomItemSubstitute(
-    InvenTree.models.InvenTreeAuditMixin, InvenTree.models.InvenTreeMetadataModel
-):
+class BomItemSubstitute(InvenTreeAuditMixin, InvenTreeMetadataModel):
     """A BomItemSubstitute provides a specification for alternative parts, which can be used in a bill of materials.
 
     Attributes:
@@ -3642,11 +3679,54 @@ class BomItemSubstitute(
 
         return ContentType.objects.get_for_model(Part), str(part_id)
 
+    def check_part_lock(self, bom_item: BomItem | None = None):
+        """Check if the assembly associated with the BomItem is locked.
+
+        Arguments:
+            bom_item: The BomItem to check (defaults to self.bom_item)
+
+        Raises:
+            ValidationError: If the assembly (or a variant assembly) is locked
+        """
+        bom_item = bom_item or self.bom_item
+
+        if bom_item:
+            bom_item.check_part_lock(bom_item.part)
+
     def save(self, *args, **kwargs):
-        """Enforce a full_clean when saving the BomItemSubstitute model."""
+        """Enforce a full_clean when saving the BomItemSubstitute model.
+
+        Raises:
+            ValidationError: If the substitute is invalid, or the assembly is locked
+        """
         self.full_clean()
 
+        self.check_part_lock()
+
+        # If this substitute is being moved from a different BomItem, check that one too
+        if self.pk:
+            old_bom_item_id = (
+                BomItemSubstitute.objects
+                .filter(pk=self.pk)
+                .values_list('bom_item', flat=True)
+                .first()
+            )
+
+            if old_bom_item_id and old_bom_item_id != self.bom_item_id:
+                if old_bom_item := BomItem.objects.filter(pk=old_bom_item_id).first():
+                    self.check_part_lock(old_bom_item)
+
         super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        """Prevent deletion of a BomItemSubstitute if the assembly is locked.
+
+        Raises:
+            ValidationError: If the assembly is locked
+        """
+        self.check_part_lock()
+
+        return super().delete(*args, **kwargs)
 
     def validate_unique(self, exclude=None):
         """Ensure that this BomItemSubstitute is "unique".
@@ -3684,7 +3764,7 @@ class BomItemSubstitute(
     )
 
 
-class PartRelated(InvenTree.models.InvenTreeMetadataModel):
+class PartRelated(InvenTreeMetadataModel):
     """Store and handle related parts (eg. mating connector, crimps, etc.)."""
 
     class Meta:

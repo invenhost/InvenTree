@@ -34,7 +34,7 @@ import {
   useLocation,
   useNavigate,
   useParams
-} from 'react-router-dom';
+} from 'react-router';
 
 import { Boundary } from '@lib/components/Boundary';
 import { StylishText } from '@lib/components/StylishText';
@@ -45,8 +45,7 @@ import {
   cancelEvent,
   useInvenTreeHotkeys
 } from '@lib/functions/Events';
-import { eventModified } from '@lib/functions/Navigation';
-import { navigateToLink } from '@lib/functions/Navigation';
+import { eventModified, navigateToLink } from '@lib/functions/Navigation';
 import type {
   PanelGroupType,
   PanelIndicatorType,
@@ -57,6 +56,7 @@ import { useDocumentVisibility, useWindowEvent } from '@mantine/hooks';
 import { modals } from '@mantine/modals';
 import { useQuery } from '@tanstack/react-query';
 import { useShallow } from 'zustand/react/shallow';
+import { useModelPanels } from '../../hooks/UseModelPanels';
 import { usePluginPanels } from '../../hooks/UsePluginPanels';
 import { useLocalState } from '../../states/LocalState';
 import { vars } from '../../theme';
@@ -100,11 +100,11 @@ function PanelTabComponent({
   expanded,
   panel,
   onClick
-}: {
+}: Readonly<{
   expanded: boolean;
   panel: PanelType;
   onClick: (event: any) => void;
-}) {
+}>) {
   const visibility = useDocumentVisibility();
   const location = useLocation();
 
@@ -559,10 +559,22 @@ function IndexPanelComponent({
  * @param collapsible - If true, the panel group can be collapsed (defaults to true)
  */
 export function PanelGroup(props: Readonly<PanelProps>) {
+  const panels = useModelPanels({
+    model: props.model,
+    id: props.id,
+    panels: props.panels
+  });
+
   return (
     <Routes>
-      <Route index element={<IndexPanelComponent {...props} />} />
-      <Route path='/:panel/*' element={<BasePanelGroup {...props} />} />
+      <Route
+        index
+        element={<IndexPanelComponent {...props} panels={panels} />}
+      />
+      <Route
+        path='/:panel/*'
+        element={<BasePanelGroup {...props} panels={panels} />}
+      />
     </Routes>
   );
 }

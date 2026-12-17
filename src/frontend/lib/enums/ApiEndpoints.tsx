@@ -57,6 +57,7 @@ export enum ApiEndpoints {
   settings_global_list = 'settings/global/',
   settings_user_list = 'settings/user/',
   news = 'news/',
+  system_messages = 'system/messages/',
   global_status = 'generic/status/',
   custom_state_list = 'generic/status/custom/',
   version = 'version/',
@@ -119,7 +120,6 @@ export enum ApiEndpoints {
   part_pricing = 'pricing/part/:id/',
   part_requirements = 'part/:id/requirements/',
   part_serial_numbers = 'part/:id/serial-numbers/',
-  part_scheduling = 'part/:id/scheduling/',
   part_pricing_internal = 'pricing/internal-price/',
   part_pricing_sale = 'pricing/sale-price/',
   part_stocktake_list = 'part/stocktake/',
@@ -180,7 +180,6 @@ export enum ApiEndpoints {
   sales_order_issue = 'order/so/:id/issue/',
   sales_order_hold = 'order/so/:id/hold/',
   sales_order_cancel = 'order/so/:id/cancel/',
-  sales_order_ship = 'order/so/:id/ship/',
   sales_order_complete = 'order/so/:id/complete/',
   sales_order_allocate = 'order/so/:id/allocate/',
   sales_order_allocate_serials = 'order/so/:id/allocate-serials/',
@@ -228,12 +227,12 @@ export enum ApiEndpoints {
   plugin_registry_status = 'plugins/status/',
   plugin_install = 'plugins/install/',
   plugin_reload = 'plugins/reload/',
-  plugin_activate = 'plugins/:key/activate/',
-  plugin_uninstall = 'plugins/:key/uninstall/',
-  plugin_admin = 'plugins/:key/admin/',
+  plugin_activate = 'plugins/:plugin/activate/',
+  plugin_uninstall = 'plugins/:plugin/uninstall/',
+  plugin_admin = 'plugins/:plugin/admin/',
 
   // User interface plugin endpoints
-  plugin_ui_features_list = 'plugins/ui/features/:feature_type/',
+  plugin_ui_features_list = 'plugins/ui/features/:feature/',
 
   // Special plugin endpoints
   plugin_locate_item = 'locate/',
@@ -246,8 +245,8 @@ export enum ApiEndpoints {
   machine_driver_list = 'machine/drivers/',
   machine_registry_status = 'machine/status/',
   machine_list = 'machine/',
-  machine_restart = 'machine/:machine/restart/',
-  machine_setting_list = 'machine/:machine/settings/',
+  machine_restart = 'machine/:id/restart/',
+  machine_setting_list = 'machine/:id/settings/',
   machine_setting_detail = 'machine/:machine/settings/:config_type/',
 
   // Miscellaneous API endpoints

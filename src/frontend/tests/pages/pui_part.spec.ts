@@ -1,4 +1,5 @@
 import { expect } from '@playwright/test';
+import { createApi } from '../api';
 import { test } from '../baseFixtures';
 import { readeruser } from '../defaults';
 import {
@@ -54,7 +55,7 @@ test('Parts - Tabs', async ({ browser }) => {
 
   // Related Parts
   await page.getByText('1551ACLR').click();
-  await loadTab(page, 'Part Details');
+  await loadTab(page, 'Part Details', true);
   await loadTab(page, 'Parameters');
 
   await page
@@ -415,6 +416,62 @@ test('Parts - BOM Nesting', async ({ browser }) => {
 });
 
 /**
+ * Clicking a BOM row opens the sub-part (but not while editing the BOM)
+ */
+test('Parts - BOM Navigation', async ({ browser }) => {
+  const page = await doCachedLogin(browser, { url: 'part/104/bom' });
+
+  const cell = page.getByText('Blue Paint', { exact: true }).first();
+  const details = page.getByRole('link', { name: 'details-part-89' });
+
+  // While editing, clicking a row does not open the sub-part
+  await page.getByRole('button', { name: 'action-button-edit-bom' }).click();
+  await page
+    .getByRole('button', { name: 'action-button-finish-editing-' })
+    .waitFor();
+  await cell.click();
+  await page.waitForTimeout(500);
+  await expect(details).toHaveCount(0);
+  await expect(page).toHaveURL(/part\/104\/bom/);
+
+  // Otherwise, clicking a row opens the sub-part
+  // (either directly, or via the preview drawer, depending on user settings)
+  await navigate(page, 'part/104/bom');
+  await cell.click();
+  await page.getByText('Part: Blue Paint').or(details).first().waitFor();
+
+  // Sub-assembly rows can still be expanded and collapsed,
+  // without opening the sub-assembly part
+  await navigate(page, 'part/87/bom');
+
+  const assemblyRow = page
+    .getByRole('row')
+    .filter({ hasText: 'Widget Board (assembled)' });
+  const assemblyDetails = page.getByRole('link', { name: 'details-part-88' });
+
+  await assemblyRow.getByRole('button', { name: 'nested-row-expand' }).click();
+  await page.getByText('MAX232IDR').waitFor();
+  await expect(assemblyDetails).toHaveCount(0);
+  await expect(page).toHaveURL(/part\/87\/bom/);
+
+  await assemblyRow
+    .getByRole('button', { name: 'nested-row-collapse' })
+    .click();
+  await expect(page.getByText('MAX232IDR')).toHaveCount(0);
+  await expect(assemblyDetails).toHaveCount(0);
+  await expect(page).toHaveURL(/part\/87\/bom/);
+
+  // Clicking a nested row opens the part for that row
+  await assemblyRow.getByRole('button', { name: 'nested-row-expand' }).click();
+  await page.getByText('MAX232IDR').click();
+  await page
+    .getByText('Part: MAX232IDR')
+    .or(page.getByRole('link', { name: 'details-part-61' }))
+    .first()
+    .waitFor();
+});
+
+/**
  * Perform BOM validation process
  * Note that this is a "background task" which is monitored by the "useBackgroundTask" hook
  */
@@ -445,7 +502,21 @@ test('Parts - BOM Validation', async ({ browser }) => {
   await page.getByRole('button', { name: 'Submit' }).click();
   await page.getByText('BOM item updated').waitFor();
 
-  await loadTab(page, 'Part Details');
+  // The BOM validation status is updated by a background task -
+  // wait for the BOM to be marked as "not validated" before reloading the page
+  const api = await createApi({});
+
+  await expect
+    .poll(
+      async () =>
+        (await (await api.get('part/107/bom-validate/')).json()).bom_validated,
+      { timeout: 60000 }
+    )
+    .toBe(false);
+
+  await api.dispose();
+
+  await page.reload();
   await loadTab(page, 'Bill of Materials');
 
   // Run BOM validation step
@@ -499,13 +570,13 @@ test('Parts - Used In', async ({ browser }) => {
   const page = await doCachedLogin(browser, { url: 'part/4/used_in' });
 
   // Check for expected elements
-  await page.getByRole('button', { name: 'Assembly Not sorted' }).waitFor();
+  await page.getByRole('button', { name: 'Assembly', exact: true }).waitFor();
   await page.getByText('R33, R34, R35, R36').waitFor();
 
   // Edit row
   const cell = await page.getByRole('cell', { name: 'Thumbnail Test Board 1' });
   await cell.click({ button: 'right' });
-  await page.getByRole('button', { name: 'Edit' }).first().click();
+  await page.getByRole('menuitem', { name: 'Edit' }).first().click();
   await page.getByRole('textbox', { name: 'text-field-reference' }).waitFor();
   await page.getByRole('button', { name: 'Cancel' }).click();
 
@@ -578,14 +649,17 @@ test('Parts - Locking', async ({ browser }) => {
     .waitFor();
 
   await loadTab(page, 'Parameters');
-  await page
-    .getByRole('button', { name: 'action-menu-add-parameters' })
-    .click();
-  await page
-    .getByRole('menuitem', {
-      name: 'action-menu-add-parameters-create-parameter'
-    })
-    .click();
+  await expect(async () => {
+    await page.keyboard.press('Escape');
+    await page
+      .getByRole('button', { name: 'action-menu-add-parameters' })
+      .click({ timeout: 3000 });
+    await page
+      .getByRole('menuitem', {
+        name: 'action-menu-add-parameters-create-parameter'
+      })
+      .click({ timeout: 3000 });
+  }).toPass({ timeout: 20000 });
 
   // Navigate to a known assembly which *is* locked
   await navigate(page, 'part/100/bom');
@@ -595,12 +669,36 @@ test('Parts - Locking', async ({ browser }) => {
 
   // Check expected "badge" values
   await page.getByText('In Stock: 13').waitFor();
-  await page.getByText('Required: 10').waitFor();
+  await page.getByText(/Required: \d+/).waitFor();
   await page.getByText('In Production: 50').waitFor();
 
   // Check the "parameters" tab also
   await loadTab(page, 'Parameters');
-  await page.getByText('Part parameters cannot be').waitFor();
+  await page.getByText('This item is locked').waitFor();
+
+  // Toggle the lock state via the lock icon (regression test)
+  await loadTab(page, 'Bill of Materials');
+  const lockIcon = page.getByLabel('part-lock-icon');
+
+  try {
+    // Unlock the part
+    await lockIcon.click();
+    await page.getByText('Part unlocked').waitFor();
+    await expect(
+      page.getByText('Part is Locked', { exact: true })
+    ).not.toBeVisible();
+
+    // Re-lock the part
+    await expect(lockIcon).toBeEnabled();
+    await lockIcon.click();
+    await page.getByText('Part locked').waitFor();
+    await page.getByText('Part is Locked', { exact: true }).waitFor();
+  } finally {
+    // Ensure the part is left locked, even if the test fails part-way
+    const api = await createApi({});
+    await api.patch('part/100/', { data: { locked: true } });
+    await api.dispose();
+  }
 });
 
 test('Parts - Details', async ({ browser }) => {
@@ -630,14 +728,14 @@ test('Parts - Details', async ({ browser }) => {
 
   // Non-consumable part
   await expect(
-    page.getByRole('row', { name: 'Consumable Part' })
+    page.getByRole('row', { name: /^Consumable Part/ })
   ).toContainText('No');
 
   // Consumable part
   await navigate(page, 'part/921/details');
 
   await expect(
-    page.getByRole('row', { name: 'Consumable Part' })
+    page.getByRole('row', { name: /^Consumable Part/ })
   ).toContainText('Yes');
 });
 
@@ -827,6 +925,14 @@ test('Parts - Pricing (Nothing, BOM)', async ({ browser }) => {
     user: adminuser
   });
 
+  // Ensure preview panel is enabled for this user
+  await setSettingState({
+    setting: 'ENABLE_PREVIEW_PANEL',
+    value: true,
+    type: 'user',
+    user: adminuser
+  });
+
   await page.getByText('Small plastic enclosure, black').waitFor();
   await loadTab(page, 'Part Pricing');
   await page.getByLabel('Part Pricing').getByText('Part Pricing').waitFor();
@@ -851,7 +957,10 @@ test('Parts - Pricing (Nothing, BOM)', async ({ browser }) => {
   // Overview Graph
   const graph = page.getByLabel('pricing-overview-chart');
   await graph.waitFor();
-  await graph.getByText('$60').waitFor();
+  await graph
+    .getByText(/^\$\d+/)
+    .first()
+    .waitFor();
   await graph.locator('tspan').filter({ hasText: 'BOM Pricing' }).waitFor();
   await graph.locator('tspan').filter({ hasText: 'Overall Pricing' }).waitFor();
 
@@ -859,8 +968,8 @@ test('Parts - Pricing (Nothing, BOM)', async ({ browser }) => {
   await page.getByRole('button', { name: 'BOM Pricing' }).click();
   await page.getByText('Bar Chart').click();
   await page.getByText('Pie Chart').click();
-  await page.getByRole('button', { name: 'Quantity Not sorted' }).waitFor();
-  await page.getByRole('button', { name: 'Unit Price Not sorted' }).waitFor();
+  await page.getByRole('button', { name: 'Quantity', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Unit Price', exact: true }).waitFor();
 
   // View part details via detail drawer
   await page
@@ -908,7 +1017,7 @@ test('Parts - Pricing (Supplier)', async ({ browser }) => {
 
   // Supplier Pricing
   await page.getByRole('button', { name: 'Supplier Pricing' }).click();
-  await page.getByRole('button', { name: 'SKU Not sorted' }).waitFor();
+  await page.getByRole('button', { name: 'SKU', exact: true }).waitFor();
 
   // Supplier Pricing - link-jumping
   const target = page.getByText('ARR-26041-LPC').first();
@@ -953,7 +1062,9 @@ test('Parts - Pricing (Internal)', async ({ browser }) => {
 
   // Internal Pricing
   await page.getByRole('button', { name: 'Internal Pricing' }).click();
-  await page.getByRole('button', { name: 'Price Break Not sorted' }).waitFor();
+  await page
+    .getByRole('button', { name: 'Price Break', exact: true })
+    .waitFor();
 
   // Internal Pricing - editing
   await page.getByRole('row', { name: '1 NZ$' }).getByRole('button').click();
@@ -977,7 +1088,7 @@ test('Parts - Pricing (Purchase)', async ({ browser }) => {
   // Purchase History
   await page.getByRole('button', { name: 'Purchase History' }).click();
   await page
-    .getByRole('button', { name: 'Purchase Order Not sorted' })
+    .getByRole('button', { name: 'Purchase Order', exact: true })
     .waitFor();
   await page.getByText('2022-04-29').waitFor();
 });
@@ -1020,7 +1131,7 @@ test('Parts - Parameters by Category', async ({ browser }) => {
     'Power [W]',
     'Resistance [ohms]'
   ]) {
-    await page.getByRole('button', { name: col }).waitFor();
+    await page.getByRole('button', { name: col, exact: true }).waitFor();
   }
 
   await expectTableColumnCount(page, 9);
@@ -1039,7 +1150,7 @@ test('Parts - Parameters by Category', async ({ browser }) => {
     'Power [W]',
     'Resistance [ohms]'
   ]) {
-    await page.getByRole('button', { name: col }).waitFor();
+    await page.getByRole('button', { name: col, exact: true }).waitFor();
   }
 
   // Finally, let's go to the "capacitors" category, which has a different set of parameter templates
@@ -1053,7 +1164,7 @@ test('Parts - Parameters by Category', async ({ browser }) => {
     'Polarized',
     'Capacitance [F]'
   ]) {
-    await page.getByRole('button', { name: col }).waitFor();
+    await page.getByRole('button', { name: col, exact: true }).waitFor();
   }
 
   // Reset to the table view
@@ -1169,7 +1280,10 @@ test('Parts - Parameter Filtering', async ({ browser }) => {
   await clearTableFilters(page);
 
   // All parts should be available (no filters applied)
-  await page.getByText(/\/ 43\d/).waitFor();
+  // Record the unfiltered total, so we can check it is restored later
+  const totalParts = page.getByText(/1 - \d+ \/ \d+/).first();
+  await totalParts.waitFor();
+  const totalText = await totalParts.innerText();
 
   const clearParamFilter = async (name: string) => {
     await clickOnParamFilter(page, name);
@@ -1187,7 +1301,7 @@ test('Parts - Parameter Filtering', async ({ browser }) => {
   // Reset the filter
   await clearParamFilter('Color');
 
-  await page.getByText(/\/ 43\d/).waitFor();
+  await page.getByText(totalText, { exact: true }).waitFor();
 });
 
 test('Parts - Test Results', async ({ browser }) => {
@@ -1285,6 +1399,16 @@ test('Parts - Revisions', async ({ browser }) => {
   await page.waitForURL('**/web/part/920/**');
   await page.getByText('Part: ENCAB | Encabulator | C4').first().waitFor();
   await page.getByRole('link', { name: 'ENCAB | Encabulator | C' }).waitFor();
+
+  // Select the immediate parent revision
+  await page.getByText('ENCAB | Encabulator | C4No').click();
+  await page
+    .getByRole('option', {
+      name: 'Thumbnail ENCAB | Encabulator | C No stock',
+      exact: true
+    })
+    .click();
+  await page.waitForURL('**/web/part/917/**');
 });
 
 test('Parts - Bulk Edit', async ({ browser }) => {

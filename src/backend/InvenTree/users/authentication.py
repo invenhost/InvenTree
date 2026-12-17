@@ -14,10 +14,20 @@ from common.settings import get_global_setting
 
 
 def mfa_enforced() -> bool:
-    """Check if MFA is enforced globally for all users."""
-    return bool(
-        settings.MFA_ENABLED
-        and get_global_setting('LOGIN_ENFORCE_MFA', None, 'INVENTREE_LOGIN_ENFORCE_MFA')
+    """Check if MFA is enforced globally for all users.
+
+    MFA enforcement is controlled by the LOGIN_ENFORCE_MFA global setting,
+    which can be overridden by the INVENTREE_LOGIN_ENFORCE_MFA environment variable.
+    """
+    if not settings.MFA_ENABLED:
+        return False
+
+    return InvenTree.helpers.str2bool(
+        get_global_setting(
+            'LOGIN_ENFORCE_MFA',
+            backup_value=None,
+            environment_key='INVENTREE_LOGIN_ENFORCE_MFA',
+        )
     )
 
 
@@ -33,7 +43,20 @@ class InvenTreeBasicAuthentication(BasicAuthentication):
 
     Checks:
     - If MFA is required and disallows basic auth
+    - Only works if BASIC_AUTH_ENABLED is True
     """
+
+    def authenticate(self, request):
+        """Only attempt basic authentication if it is enabled."""
+        if not settings.BASIC_AUTH_ENABLED:
+            return None
+        return super().authenticate(request)
+
+    def authenticate_header(self, request):
+        """Only advertise basic authentication if it is enabled."""
+        if not settings.BASIC_AUTH_ENABLED:
+            return ''
+        return super().authenticate_header(request)
 
     def authenticate_credentials(self, userid, password, request=None):
         """Also check if MFA is required for the user."""

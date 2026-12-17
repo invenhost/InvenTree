@@ -1,11 +1,11 @@
-import { type Page, expect } from '@playwright/test';
+import { type Locator, type Page, expect } from '@playwright/test';
 import { createApi } from './api';
 
 export const clickOnParamFilter = async (page: Page, name: string) => {
-  const button = await page
-    .getByRole('button', { name: `${name} Not sorted` })
-    .getByRole('button')
-    .first();
+  const button = page.getByRole('button', {
+    name: `Filter ${name}`,
+    exact: true
+  });
   await button.scrollIntoViewIfNeeded();
   await button.click();
 };
@@ -91,6 +91,27 @@ export const clickOnRowMenu = async (cell) => {
   await row.getByLabel(/row-action-menu-/i).click();
 };
 
+/**
+ * Open the row menu for the given cell, and click on the specified menu item.
+ *
+ * If the table is refreshed while the menu is open, the row is re-rendered and
+ * the menu is closed - so both steps are retried together.
+ */
+export const clickOnRowMenuItem = async (
+  page: Page,
+  cell: Locator,
+  name: string
+) => {
+  await expect(async () => {
+    // Close any menu which is still open from a previous attempt
+    await page.keyboard.press('Escape');
+    await clickOnRowMenu(cell);
+    await page
+      .getByRole('menuitem', { name: name, exact: true })
+      .click({ timeout: 2500 });
+  }).toPass({ timeout: 30000 });
+};
+
 interface NavigateOptions {
   waitUntil?: 'load' | 'domcontentloaded' | 'networkidle';
   baseUrl?: string;
@@ -115,6 +136,31 @@ export const navigate = async (
     : url;
 
   await page.goto(path, { waitUntil: options?.waitUntil ?? 'load' });
+};
+
+/**
+ * Ctrl+click a link, and return the new tab which it opens (in the same browser context).
+ *
+ * A modified click occasionally fails to open a new tab in CI - so the
+ * click is retried (with a short per-attempt timeout) rather than
+ * waiting for the entire test timeout on a single attempt.
+ */
+export const openInNewTab = async (
+  page: Page,
+  link: Locator,
+  url: string | RegExp
+): Promise<Page> => {
+  const context = page.context();
+  let popup: Page | undefined;
+
+  await expect(async () => {
+    const popupPromise = context.waitForEvent('page', { timeout: 5000 });
+    await link.click({ modifiers: ['ControlOrMeta'], timeout: 5000 });
+    popup = await popupPromise;
+  }).toPass({ timeout: 30000 });
+
+  await popup!.waitForURL(url);
+  return popup!;
 };
 
 /**
@@ -173,23 +219,21 @@ export const deletePart = async (name: string) => {
     .then((res) => res.json());
   const existingPart = parts.find((p: any) => p.name === name);
   if (existingPart) {
-    await api.patch(`part/${existingPart.pk}/`, {
-      data: { active: false }
+    // Parts must be inactive (and unlocked) before they can be deleted.
+    // Note: other tests may run concurrently against the same database
+    const patch = await api.patch(`part/${existingPart.pk}/`, {
+      data: { active: false, locked: false }
     });
+    expect(patch.status(), await patch.text()).toBe(200);
+
     const res = await api.delete(`part/${existingPart.pk}/`);
-    expect(res.status()).toBe(204);
+    expect(res.status(), await res.text()).toBe(204);
   }
 };
 
 // Click on the column sorting toggle
 export const toggleColumnSorting = async (page: Page, columnName: string) => {
-  // Click on the column header to toggle sorting
-  const regex = new RegExp(
-    `^${columnName}\\s*(Not sorted|Sorted ascending|Sorted descending)$`,
-    'i'
-  );
-
-  await page.getByRole('button', { name: regex }).click();
+  await page.getByRole('button', { name: columnName, exact: true }).click();
   await page.waitForTimeout(50);
   await page.waitForLoadState('networkidle');
 };
@@ -261,4 +305,28 @@ export const waitForDataOutput = async (
   } finally {
     page.off('popup', closePopup);
   }
+};
+
+/**
+ * Handle a re-authentication (password) prompt, if one is displayed.
+ */
+// Handle a re-authentication prompt (if displayed)
+export const reauthenticate = async (
+  page: Page,
+  password: string,
+  time = 3000
+) => {
+  const dialog = page.getByRole('dialog', { name: 'Reauthenticate' });
+  const visible = await dialog
+    .waitFor({ timeout: time })
+    .then(() => true)
+    .catch(() => false);
+
+  if (visible) {
+    await dialog.locator('input[type="password"]').fill(password);
+    await dialog.getByRole('button', { name: 'Submit', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+  }
+
+  return visible;
 };

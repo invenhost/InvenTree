@@ -13,18 +13,19 @@ from django.views.generic.base import RedirectView
 import django_filters.rest_framework.filters as rest_filters
 import structlog
 from allauth.account.internal.flows.reauthentication import (
-    did_recently_authenticate,
+    did_recently_reauthenticate,
     get_reauthentication_flows,
 )
 from allauth.mfa.utils import is_mfa_enabled
 from django_filters.rest_framework.filterset import FilterSet
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
-from rest_framework import exceptions, status
+from rest_framework import exceptions, permissions, status
 from rest_framework.generics import DestroyAPIView, GenericAPIView
 from rest_framework.response import Response
 
 import InvenTree.helpers
 import InvenTree.permissions
+import users.permissions
 from InvenTree.fields import InvenTreeOutputOption, OutputConfiguration
 from InvenTree.filters import SEARCH_ORDER_FILTER
 from InvenTree.mixins import (
@@ -197,6 +198,23 @@ class UserDetail(RetrieveUpdateDestroyAPI):
     serializer_class = ExtendedUserSerializer
     permission_classes = [InvenTree.permissions.StaffRolePermissionOrReadOnly]
 
+    def check_object_permissions(self, request, obj):
+        """Prevent non-superuser accounts from modifying a superuser account.
+
+        A staff user with the 'admin' role may edit other users, but must not be
+        able to change (e.g. the email address), deactivate or delete a superuser.
+        Otherwise they could take over the superuser account.
+        """
+        super().check_object_permissions(request, obj)
+
+        if request.method in permissions.SAFE_METHODS:
+            return
+
+        if not users.permissions.can_modify_user(request.user, obj):
+            raise exceptions.PermissionDenied(
+                _('Only a superuser can modify a superuser account')
+            )
+
     def perform_destroy(self, instance):
         """Override destroy method to ensure sessions are deleted first."""
         # Remove all sessions for this user
@@ -292,7 +310,7 @@ class UserList(ListCreateAPI):
     - Otherwise authenticated users have read-only access
     """
 
-    queryset = User.objects.all().prefetch_related('groups')
+    queryset = User.objects.all().select_related('profile').prefetch_related('groups')
     serializer_class = UserCreateSerializer
 
     # User must have the right role, AND be a staff user, else read-only
@@ -379,6 +397,34 @@ class RuleSetDetail(RuleSetMixin, RetrieveUpdateDestroyAPI):
     """Detail endpoint for a particular RuleSet instance."""
 
 
+def check_token_reauthentication(request) -> Response | None:
+    """Check that a user is allowed to be issued a new API token.
+
+    If the user has MFA enabled, they must have recently (re)authenticated
+    before a new token can be issued. Otherwise a stolen (or aged) session
+    could be converted into a long-lived API token without the second factor.
+
+    This check must be applied to *every* API endpoint which issues new tokens.
+
+    Returns:
+        None if the user may be issued a token, or a 401 response
+        describing the required reauthentication flows.
+    """
+    user = request.user
+
+    if is_mfa_enabled(user) and not did_recently_reauthenticate(request):
+        return Response(
+            {
+                'id': 'reauthentication_required',
+                'detail': _('Reauthentication is required to generate a token'),
+                'data': {'flows': get_reauthentication_flows(user)},
+            },
+            status=status.HTTP_401_UNAUTHORIZED,
+        )
+
+    return None
+
+
 class GetAuthToken(GenericAPIView):
     """Return authentication token for an authenticated user."""
 
@@ -409,16 +455,8 @@ class GetAuthToken(GenericAPIView):
         if not user.is_authenticated:
             raise exceptions.NotAuthenticated()  # pragma: no cover
 
-        # does this user have MFA set up? if so: was he recently verified?
-        if is_mfa_enabled(user) and not did_recently_authenticate(request):
-            return Response(
-                {
-                    'id': 'reauthentication_required',
-                    'detail': _('Reauthentication is required to generate a token'),
-                    'data': {'flows': get_reauthentication_flows(user)},
-                },
-                status=status.HTTP_401_UNAUTHORIZED,
-            )
+        if reauth_response := check_token_reauthentication(request):
+            return reauth_response
 
         name = ApiToken.sanitize_name(name)
 
@@ -533,6 +571,9 @@ class TokenListView(TokenMixin, ListCreateAPI):
 
     def create(self, request, *args, **kwargs):
         """Create token and show key to user."""
+        if reauth_response := check_token_reauthentication(request):
+            return reauth_response
+
         resp = super().create(request, *args, **kwargs)
         resp.data['token'] = self._created_token.token
 

@@ -11,7 +11,7 @@ import {
   IconSwitch3
 } from '@tabler/icons-react';
 import { type ReactNode, useCallback, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router';
 
 import { ActionButton } from '@lib/components/ActionButton';
 import {
@@ -58,10 +58,7 @@ import {
   useEditApiFormModal
 } from '../../hooks/UseForm';
 import { useImporterState } from '../../states/ImporterState';
-import {
-  useGlobalSettingsState,
-  useUserSettingsState
-} from '../../states/SettingsStates';
+import { useUserSettingsState } from '../../states/SettingsStates';
 import { useUserState } from '../../states/UserState';
 
 // Calculate the total stock quantity available for a given BomItem
@@ -125,12 +122,7 @@ export function BomTable({
 
   const [isEditing, setIsEditing] = useState<boolean>(false);
 
-  const globalSettings = useGlobalSettingsState();
-
-  const isLocked = useMemo(
-    () => globalSettings.isSet('PART_ENABLE_LOCKING') && (partLocked ?? false),
-    [globalSettings, partLocked]
-  );
+  const isLocked = partLocked ?? false;
 
   const userSettings = useUserSettingsState();
 
@@ -195,6 +187,12 @@ export function BomTable({
       IPNColumn({
         accessor: 'sub_part_detail.IPN'
       }),
+      {
+        accessor: 'sub_part_detail.revision',
+        title: t`Revision`,
+        switchable: true,
+        defaultVisible: false
+      },
       CategoryColumn({
         accessor: 'category_detail',
         defaultVisible: false,
@@ -280,7 +278,7 @@ export function BomTable({
         sortable: false,
         render: (record: any) => {
           const units = record.sub_part_detail?.units;
-          const multiple: number | null = record.round_up_multiple;
+          const multiple: number | null = record.rounding_multiple;
 
           if (multiple == null) {
             return '-';
@@ -310,6 +308,7 @@ export function BomTable({
       {
         accessor: 'substitutes',
         defaultVisible: false,
+        filter: ['has_substitutes'],
         render: (row: any) => {
           const substitutes = row.substitutes ?? [];
 
@@ -624,6 +623,11 @@ export function BomTable({
         label: t`Has Pricing`,
         description: t`Show items with pricing`
       },
+      {
+        name: 'has_substitutes',
+        label: t`Has Substitutes`,
+        description: t`Show items which have substitute parts`
+      },
       PartCategoryFilter()
     ];
   }, [partId, params]);
@@ -872,7 +876,8 @@ export function BomTable({
             tableFilters: tableFilters,
             modelType: ModelType.part,
             modelField: 'sub_part',
-            onCellClick: () => {},
+            // Navigate to the sub-part when a row is clicked (except while editing)
+            onCellClick: isEditing ? () => {} : undefined,
             rowActions: isEditing ? rowActions : undefined,
             enableSelection: isEditing && !isLocked,
             enableBulkDelete:

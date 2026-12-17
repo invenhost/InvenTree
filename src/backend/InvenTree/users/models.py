@@ -23,11 +23,13 @@ from django.utils.translation import gettext_lazy as _
 
 import structlog
 from allauth.account.models import EmailAddress
+from allauth.account.signals import password_reset
 from rest_framework.authtoken.models import Token as AuthToken
 
 import InvenTree.helpers
-import InvenTree.models
 from common.settings import get_global_setting
+from common.validators import validate_locale
+from generic.models.modelmixins import InvenTreeMetadataMixin
 from InvenTree.ready import isImportingData, isReadOnlyCommand
 from web.tips import KNOWN_IDS
 
@@ -52,7 +54,7 @@ User.add_to_class('__str__', user_model_str)  # Overriding User.__str__
 
 
 if settings.LDAP_AUTH:  # pragma: no cover
-    from django_auth_ldap.backend import populate_user  # ty: ignore[unresolved-import]
+    from django_auth_ldap.backend import populate_user  # ty: ignore[import-not-found]
 
     @receiver(populate_user)
     def create_email_address(user, **kwargs):
@@ -89,7 +91,7 @@ def default_token_expiry():
     return InvenTree.helpers.current_date() + datetime.timedelta(days=365)
 
 
-class ApiToken(AuthToken, InvenTree.models.MetadataMixin):
+class ApiToken(AuthToken, InvenTreeMetadataMixin):
     """Extends the default token model provided by djangorestframework.authtoken.
 
     Extensions:
@@ -404,6 +406,36 @@ def api_token_notification(sender, instance: ApiToken, created, **kwargs):
     notify_api_token(instance)
 
 
+@receiver(password_reset, dispatch_uid='verify_email_on_password_reset')
+def verify_email_on_password_reset(sender, request, user, **kwargs):
+    """Mark the user's email address as verified after a successful password reset.
+
+    Completing a password reset proves control of the mailbox the reset link (or code)
+    was sent to. Without this, users created by an administrator (whose email address
+    is stored as unverified) cannot register an MFA device, which locks them out
+    entirely when MFA is enforced.
+
+    To avoid verifying an address the user did not prove control of, this only applies
+    when the user has exactly one email address and it matches their account email.
+    """
+    if not user or not user.email:
+        return
+
+    addresses = list(EmailAddress.objects.filter(user=user)[:2])
+
+    if len(addresses) != 1:
+        return
+
+    address = addresses[0]
+
+    if address.verified or address.email.lower() != user.email.lower():
+        return
+
+    address.verified = True
+    address.save(update_fields=['verified'])
+    logger.info('Email address verified via password reset for user %s', user.pk)
+
+
 class RuleSet(models.Model):
     """A RuleSet is somewhat like a superset of the django permission class, in that in encapsulates a bunch of permissions.
 
@@ -557,19 +589,27 @@ class Owner(models.Model):
 
     owner = GenericForeignKey('owner_type', 'owner_id')
 
+    @property
+    def owner_type_name(self) -> str:
+        """Return the name of the owner type (e.g. 'user' or 'group').
+
+        Uses the ContentType cache, rather than a database query for each Owner instance.
+        """
+        return ContentType.objects.get_for_id(self.owner_type_id).name
+
     def __str__(self):
         """Defines the owner string representation."""
-        if self.owner_type.name == 'user' and get_global_setting(
+        if self.owner_type_name == 'user' and get_global_setting(
             'DISPLAY_FULL_NAMES', cache=True
         ):
             display_name = self.owner.get_full_name()
         else:
             display_name = str(self.owner)
-        return f'{display_name} ({self.owner_type.name})'
+        return f'{display_name} ({self.owner_type_name})'
 
     def name(self):
         """Return the 'name' of this owner."""
-        if self.owner_type.name == 'user' and get_global_setting(
+        if self.owner_type_name == 'user' and get_global_setting(
             'DISPLAY_FULL_NAMES', cache=True
         ):
             if self.owner and hasattr(self.owner, 'get_full_name'):
@@ -581,7 +621,7 @@ class Owner(models.Model):
 
     def label(self):
         """Return the 'type' label of this owner i.e. 'user' or 'group'."""
-        return str(self.owner_type.name)
+        return str(self.owner_type_name)
 
     @classmethod
     def create(cls, obj):
@@ -677,8 +717,9 @@ def create_owner(sender, instance, **kwargs):
 @receiver(post_delete, sender=get_user_model(), dispatch_uid='delete_owner')
 def delete_owner(sender, instance, **kwargs):
     """Callback function to delete an owner instance after either a new group or user instance is deleted."""
-    owner = Owner.get_owner(instance)
-    owner.delete()
+    # The Owner may not exist (e.g. if the user or group was created during data import)
+    if owner := Owner.get_owner(instance):
+        owner.delete()
 
 
 @receiver(post_save, sender=Group, dispatch_uid='create_missing_rule_sets')
@@ -692,7 +733,7 @@ def create_missing_rule_sets(sender, instance, **kwargs):
     update_group_roles(instance)
 
 
-class UserProfile(InvenTree.models.MetadataMixin):
+class UserProfile(InvenTreeMetadataMixin):
     """Model to store additional user profile information."""
 
     class UserType(models.TextChoices):
@@ -721,6 +762,16 @@ class UserProfile(InvenTree.models.MetadataMixin):
         null=True,
         verbose_name=_('Language'),
         help_text=_('Preferred language for the user'),
+    )
+    regional_locale = models.CharField(
+        max_length=35,
+        blank=True,
+        null=True,
+        validators=[validate_locale],
+        verbose_name=_('Regional Locale'),
+        help_text=_(
+            'Locale for dates, numbers and currency, e.g. en-NL. Leave blank to use the system default.'
+        ),
     )
     theme = models.JSONField(
         blank=True,
@@ -824,7 +875,7 @@ def create_or_update_user_profile(sender, instance, created, **kwargs):
     instance.profile.save()
 
 
-class TipResult(InvenTree.models.MetadataMixin):
+class TipResult(InvenTreeMetadataMixin):
     """Model representing a tip result."""
 
     class Meta:
@@ -853,6 +904,14 @@ class TipResult(InvenTree.models.MetadataMixin):
         verbose_name=_('Updated'),
         help_text=_('The last time this tip result was updated'),
     )
+
+    def check_permission(self, permission, user):
+        """Check if the user has the required permission for this tip result.
+
+        TipResult has no RuleSet permissions of its own (it is ignore-listed),
+        so only the owning user may access it (mirrors TipResultDetail).
+        """
+        return self.user_id == user.pk
 
     def __str__(self):
         """Return string representation of the tip result."""

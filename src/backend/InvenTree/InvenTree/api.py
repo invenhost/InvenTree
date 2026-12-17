@@ -31,7 +31,9 @@ import InvenTree.filters
 import InvenTree.permissions
 import InvenTree.version
 from audit.helpers import write_batched
+from common.locales import RegionalLocaleInfo, get_regional_locale_info
 from common.settings import get_global_setting
+from generic.search import get_search_filters, get_search_providers
 from InvenTree import helpers, ready
 from InvenTree.auth_overrides import registration_enabled
 from InvenTree.mixins import ListCreateAPI
@@ -266,6 +268,9 @@ class InfoApiSerializer(serializers.Serializer):
     debug_mode = serializers.BooleanField(read_only=True)
     docker_mode = serializers.BooleanField(read_only=True)
     default_locale = serializers.CharField(read_only=True)
+    default_regional_locale = serializers.CharField(read_only=True)
+    regional_locale_info = serializers.SerializerMethodField()
+
     customize = CustomizeSerializer(read_only=True)
     system_health = serializers.BooleanField(read_only=True)
     database = serializers.CharField(read_only=True)
@@ -276,6 +281,10 @@ class InfoApiSerializer(serializers.Serializer):
     settings = SettingsSerializer(read_only=True, many=False)
     """System state details that are mainly for warning purposes and do not require a hard API contract."""
     system_state = serializers.JSONField(read_only=True)
+
+    def get_regional_locale_info(self, obj) -> RegionalLocaleInfo:
+        """Return calendar conventions for the default regional locale."""
+        return obj['regional_locale_info']
 
 
 class InfoView(APIView):
@@ -313,6 +322,7 @@ class InfoView(APIView):
             # Might be Token auth - check if so
             is_staff = self.check_auth_header(request)
 
+        locale_info = get_regional_locale_info()
         data = {
             'server': 'InvenTree',
             'id': InvenTree.version.inventree_identifier(),
@@ -328,6 +338,8 @@ class InfoView(APIView):
             'debug_mode': settings.DEBUG,
             'docker_mode': settings.DOCKER,
             'default_locale': settings.LANGUAGE_CODE,
+            'default_regional_locale': locale_info['code'],
+            'regional_locale_info': locale_info,
             'customize': {
                 'logo': helpers.getLogoImage(),
                 'splash': helpers.getSplashScreen(),
@@ -355,7 +367,10 @@ class InfoView(APIView):
                     'LOGIN_ENABLE_PWD_FORGOT'
                 ),
             },
-            'system_state': {'cors_allow_all': settings.CORS_ALLOW_ALL_ORIGINS},
+            'system_state': {
+                'cors_allow_all': settings.CORS_ALLOW_ALL_ORIGINS,
+                'basic_auth_enabled': settings.BASIC_AUTH_ENABLED if is_staff else None,
+            },
         }
         if nonce := request.query_params.get('link_nonce'):
             data['link'] = calculate_proof(nonce)
@@ -794,37 +809,11 @@ class APISearchView(GenericAPIView):
 
     def get_result_types(self):
         """Construct a list of search types we can return."""
-        import build.api
-        import company.api
-        import order.api
-        import part.api
-        import stock.api
-
-        return {
-            'build': build.api.BuildList,
-            'company': company.api.CompanyList,
-            'supplier': company.api.CompanyList,
-            'manufacturer': company.api.CompanyList,
-            'customer': company.api.CompanyList,
-            'manufacturerpart': company.api.ManufacturerPartList,
-            'supplierpart': company.api.SupplierPartList,
-            'part': part.api.PartList,
-            'partcategory': part.api.CategoryList,
-            'purchaseorder': order.api.PurchaseOrderViewSet,
-            'returnorder': order.api.ReturnOrderList,
-            'salesorder': order.api.SalesOrderList,
-            'salesordershipment': order.api.SalesOrderShipmentList,
-            'stockitem': stock.api.StockList,
-            'stocklocation': stock.api.StockLocationList,
-        }
+        return get_search_providers()
 
     def get_result_filters(self):
         """Provide extra filtering options for particular search groups."""
-        return {
-            'supplier': {'is_supplier': True},
-            'manufacturer': {'is_manufacturer': True},
-            'customer': {'is_customer': True},
-        }
+        return get_search_filters()
 
     def post(self, request, *args, **kwargs):
         """Perform search query against available models."""

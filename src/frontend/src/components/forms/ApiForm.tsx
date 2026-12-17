@@ -20,7 +20,7 @@ import {
   type SubmitHandler,
   useForm
 } from 'react-hook-form';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router';
 
 import { Boundary } from '@lib/components/Boundary';
 import { isTrue } from '@lib/functions/Conversion';
@@ -261,7 +261,28 @@ export function ApiForm({
         props.pathParams,
         props.queryParams
       ),
-    [props.url, props.pk, props.pathParams]
+    [props.url, props.pk, props.pathParams, props.queryParams]
+  );
+
+  // Collect any query parameters which individual fields require,
+  // in order to populate their values from the initial data request
+  // (e.g. optional serializer fields such as 'tags').
+  // This ensures the form fetches the required data independent of where it is launched.
+  const fetchParams: Record<string, string> = useMemo(() => {
+    const params: Record<string, string> = {};
+
+    mapFields(props.fields ?? {}, (_path, field) => {
+      Object.assign(params, field.fetchParams ?? {});
+      return undefined;
+    });
+
+    return params;
+  }, [props.fields]);
+
+  // Stable key for the fetch params, for use in query keys
+  const fetchParamsKey: string = useMemo(
+    () => new URLSearchParams(fetchParams).toString(),
+    [fetchParams]
   );
 
   // Define function to process API response
@@ -269,7 +290,7 @@ export function ApiForm({
     const res: NestedDict = {};
 
     for (const [k, field] of Object.entries(fields)) {
-      const dataValue = data[k];
+      const dataValue = field.hideInitialValue ? undefined : data[k];
 
       if (
         field.field_type === 'nested object' &&
@@ -298,22 +319,26 @@ export function ApiForm({
       props.method,
       props.url,
       props.pk,
-      props.pathParams
+      props.pathParams,
+      fetchParamsKey
     ],
     queryFn: async () => {
-      return await api.get(url).then((response: any) => {
-        // Process API response
-        const fetchedData: any = processFields(fields, response.data);
+      return await api
+        .get(url, { params: fetchParams })
+        .then((response: any) => {
+          // Process API response
+          const fetchedData: any = processFields(fields, response.data);
 
-        // Update form values, but only for the fields specified for this form
-        form.reset(fetchedData);
-        return fetchedData;
-      });
+          // Update form values, but only for the fields specified for this form
+          form.reset(fetchedData);
+          return fetchedData;
+        });
     }
   });
 
   useEffect(() => {
-    const _fields: any = props.fields || {};
+    // Shallow copy, so that per-key replacements below do not leak into props.fields
+    const _fields: any = { ...(props.fields || {}) };
     const _initialData: any = props.initialData || {};
     const _fetchedData: any = initialDataQuery.data || {};
 
@@ -331,6 +356,17 @@ export function ApiForm({
       // Ensure fetched data overrides also
       if (_fetchedData && k in _fetchedData) {
         _fields[k].value = _fetchedData[k];
+      }
+
+      // If a field requires specific fetch params, but the server did not return a value,
+      // exclude the field from the form. Otherwise, submitting an (incorrectly) empty value
+      // could overwrite existing data on the server (e.g. clearing existing tags)
+      if (
+        _fields[k].fetchParams &&
+        initialDataQuery.data &&
+        _fetchedData[k] === undefined
+      ) {
+        _fields[k] = { ..._fields[k], hidden: true, exclude: true };
       }
     }
 
@@ -362,7 +398,8 @@ export function ApiForm({
           props.method,
           props.url,
           props.pk,
-          props.pathParams
+          props.pathParams,
+          fetchParamsKey
         ]
       });
       initialDataQuery.refetch();
@@ -419,6 +456,10 @@ export function ApiForm({
     let jsonData = { ...data };
     const formData = new FormData();
 
+    // For table fields which skip rows on submission,
+    // map each submitted row index back to the displayed row index
+    const submittedRows: Record<string, number[]> = {};
+
     Object.keys(data).forEach((key: string) => {
       let value: any = data[key];
       const field: ApiFormFieldType = fields[key] ?? {};
@@ -431,6 +472,19 @@ export function ApiForm({
 
       // Special consideration for various field types
       switch (field_type) {
+        case 'table':
+          // Omit any rows which should not be submitted
+          if (field.skipRow && Array.isArray(value)) {
+            const rows: any[] = value;
+            const indices = rows
+              .map((_row, idx) => idx)
+              .filter((idx) => !field.skipRow?.(rows[idx]));
+
+            submittedRows[key] = indices;
+            value = indices.map((idx) => rows[idx]);
+            jsonData[key] = value;
+          }
+          break;
         case 'boolean':
           // Ensure boolean values are actually boolean
           value = isTrue(value) || false;
@@ -617,12 +671,6 @@ export function ApiForm({
                 for (const [k, v] of Object.entries(errors)) {
                   const path = _path ? `${_path}.${k}` : k;
 
-                  // Known error keys are displayed as non-field errors
-                  if (NON_FIELD_ERROR_KEYS.includes(k)) {
-                    processErrors(v);
-                    continue;
-                  }
-
                   // Nested errors (below the top level) cannot be mapped to a form field,
                   // so they are displayed as non-field errors rather than being dropped
                   if (_path) {
@@ -631,6 +679,13 @@ export function ApiForm({
                   }
 
                   const field = fields[k];
+
+                  // Known error keys are displayed as non-field errors,
+                  // unless the key matches a form field (e.g. a "reason" field)
+                  if (!field && NON_FIELD_ERROR_KEYS.includes(k)) {
+                    processErrors(v);
+                    continue;
+                  }
 
                   // Ignore top-level keys which do not correspond to a form field
                   // (e.g. response metadata such as "transition" or "state")
@@ -656,7 +711,10 @@ export function ApiForm({
                       ? v.map((item: any, idx: number) => [`${idx}`, item])
                       : Object.entries(v);
 
-                    rows.forEach(([idx, item]) => {
+                    rows.forEach(([rowIdx, item]) => {
+                      // Account for any rows which were skipped on submission
+                      const idx = submittedRows[k]?.[Number(rowIdx)] ?? rowIdx;
+
                       // Row-level error (not associated with a particular column)
                       if (
                         typeof item !== 'object' ||
@@ -707,6 +765,56 @@ export function ApiForm({
               props.onFormError?.(error, form);
 
               break;
+            case 401:
+              // The server may require the user to re-authenticate (e.g. MFA)
+              // before the action can be performed
+              if (
+                error.response.data?.id === 'reauthentication_required' &&
+                !!props.onFormError
+              ) {
+                setNonFieldErrors([
+                  error.response.data?.detail ??
+                    t`Reauthentication is required to continue`
+                ]);
+                props.onFormError(error, form);
+                break;
+              }
+
+              invalidResponse(error.response.status);
+              props.onFormError?.(error, form);
+              break;
+            case 409:
+              // The item is locked by another process (e.g. a background task),
+              // and the request was not applied - the user can retry
+              setNonFieldErrors([
+                error.response.data?.detail ??
+                  t`This item is being updated by another process. Please try again.`
+              ]);
+              props.onFormError?.(error, form);
+              break;
+            case 500: {
+              // Internal server error - display the error within the form,
+              // so that the user can see what went wrong (and retry if appropriate)
+              const _serverErrors: string[] = [t`Internal server error`];
+              const data = error.response.data;
+
+              // Only extract messages from a structured (JSON) response.
+              // A non-JSON response (e.g. an HTML error page) is not displayed.
+              if (data && typeof data === 'object' && !Array.isArray(data)) {
+                for (const key of ['error', 'detail']) {
+                  const value = data[key];
+
+                  if (typeof value === 'string' && value.trim()) {
+                    _serverErrors.push(value);
+                  }
+                }
+              }
+
+              invalidResponse(error.response.status);
+              setNonFieldErrors(_serverErrors);
+              props.onFormError?.(error, form);
+              break;
+            }
             default:
               // Unexpected state on form error
               invalidResponse(error.response.status);

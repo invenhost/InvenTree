@@ -49,6 +49,10 @@ Token authentication is recommended as it provides much faster API access and is
 
 Users can authenticate against the API using basic authentication - specifically a valid combination of `username` and `password` credentials.
 
+!!! warning "Can be disabled"
+    Basic authentication can be disabled. This is controlled by the setting `INVENTREE_BASIC_AUTH_ENABLED` (or `basic_auth_enabled` in the [configuration file](../start/config.md#authentication)) to `False`. A warning ([INVE-W18](../settings/error_codes.md#inve-w18)) is logged and shown to staff users while it is enabled.
+
+
 Basic authentication attempts might run into rate limits during authentication on busy instances, as this is a likely place of attacks. Prefer Token or OAuth2 authentication instead.
 
 !!! warning "Multi factor authentication"
@@ -63,7 +67,7 @@ Each user is assigned an authentication token which can be used to access the AP
 
 #### Requesting a Token
 
-If a user does not already have an access token, they can request one via the user interface under the security user settings or the API interface, using a basic authentication request.
+If a user does not already have an access token, they can request one via the user interface under the security user settings or the API interface, using a basic authentication request (only if [basic authentication](#basic-auth) is enabled).
 
 !!! warning "Tokens are only available once"
     Regardless of the request path used to obtain the token, it will only be displayed or provided once. Ensure that you copy and store it securely when it is first issued. Requesting a token with the same name will re-issue a new token, invalidating all previous ones of the same name.
@@ -170,6 +174,10 @@ r:change:part
 r:delete:stock
 ```
 
+#### Media files
+
+Media files (such as images and attachments) are served by the proxy server, which checks each request against the `/auth/` endpoint. An OAuth2 access token which holds the `g:read` scope is accepted for this check, so a client can fetch media files with the same `Authorization: Bearer <token>` header it uses for the API.
+
 The general scopes `g:read` and `g:write` cover endpoints which are not associated with a specific role - `g:read` only grants read access (`GET`, `HEAD`, `OPTIONS`), write operations require `g:write`.
 
 !!! warning "Scopes restrict - they do not grant"
@@ -199,3 +207,7 @@ Or, when accessing the API from an account which has read-only permissions:
 ### Permission Denied
 
 If an API action outside of the user's role(s) is attempted, the server will respond with a 403 permission error message.
+
+### Conflict
+
+If an API request attempts to modify an object which is currently locked by another process (e.g. a background task), the server may respond with a `409 Conflict` error. No changes are made, and the request can safely be retried once the other process has finished. Refer to the [database concurrency](../concepts/concurrency.md) documentation for more information.

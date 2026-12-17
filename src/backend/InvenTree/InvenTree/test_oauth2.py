@@ -3,6 +3,7 @@
 import json
 import re
 from datetime import timedelta
+from http.cookies import SimpleCookie
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -64,9 +65,17 @@ class OAuth2ScopeTests(InvenTreeAPITestCase):
         """Perform an API request with an OAuth2 token, the way a non-browser client can.
 
         CSRF checks are enforced, but the client provides a matching CSRF cookie and header.
+
+        The client is reused, as constructing a new one reloads the middleware chain
+        (including a full WhiteNoise static file scan) on every request. Cookies are
+        reset for each request, so no session state carries over between requests.
         """
-        client = APIClient(enforce_csrf_checks=True, raise_request_exception=False)
-        client.cookies['csrftoken'] = CSRF_TOKEN
+        client = getattr(self, '_oauth2_client', None)
+        if client is None:
+            client = APIClient(enforce_csrf_checks=True, raise_request_exception=False)
+            self._oauth2_client = client
+
+        client.cookies = SimpleCookie({'csrftoken': CSRF_TOKEN})
 
         return client.generic(
             method,
@@ -167,6 +176,63 @@ class OAuth2ScopeTests(InvenTreeAPITestCase):
         )
         self.assertNotEqual(response.status_code, 200)
         self.assertFalse(EmailAddress.objects.filter(email='new@example.com').exists())
+
+    def test_auth_check_accepts_read_token(self):
+        """The 'auth' check (which guards /media/ files) accepts OAuth2 tokens with the read scope."""
+        url = reverse('auth-check')
+
+        response = self.oauth2_request(
+            self.get_token(f'openid {DEFAULT_READ}'), 'GET', url
+        )
+        self.assertEqual(response.status_code, 200)
+
+        # Missing the read scope
+        response = self.oauth2_request(self.get_token('openid'), 'GET', url)
+        self.assertEqual(response.status_code, 401)
+
+        # Unknown token
+        response = self.client.get(url, HTTP_AUTHORIZATION='Bearer not-a-real-token')
+        self.assertEqual(response.status_code, 401)
+
+        # Expired token
+        token = self.get_token(f'openid {DEFAULT_READ}')
+        token.expires = timezone.now() - timedelta(minutes=1)
+        token.save()
+        response = self.oauth2_request(token, 'GET', url)
+        self.assertEqual(response.status_code, 401)
+
+        # Revoked token
+        token = self.get_token(f'openid {DEFAULT_READ}')
+        token.revoke()
+        response = self.oauth2_request(token, 'GET', url)
+        self.assertEqual(response.status_code, 401)
+
+        # Inactive user
+        token = self.get_token(f'openid {DEFAULT_READ}')
+        self.user.is_active = False
+        self.user.save()
+        response = self.oauth2_request(token, 'GET', url)
+        self.assertEqual(response.status_code, 401)
+        self.user.is_active = True
+        self.user.save()
+
+        # MFA enforced, but the user has no MFA configured
+        with override_settings(MFA_ENABLED=True):
+            from common.models import InvenTreeSetting
+
+            InvenTreeSetting.set_setting('LOGIN_ENFORCE_MFA', True)
+            response = self.oauth2_request(token, 'GET', url)
+            self.assertEqual(response.status_code, 401)
+            InvenTreeSetting.set_setting('LOGIN_ENFORCE_MFA', False)
+
+        # The API token still works
+        api_token = ApiToken.objects.create(user=self.user, name='media')
+        response = self.client.get(url, HTTP_AUTHORIZATION=f'Token {api_token.token}')
+        self.assertEqual(response.status_code, 200)
+
+        # Bearer token header with an API token also works
+        response = self.client.get(url, HTTP_AUTHORIZATION=f'Bearer {api_token.token}')
+        self.assertEqual(response.status_code, 200)
 
     def test_scope_check_cannot_be_bypassed(self):
         """Permission classes which override `has_permission` still enforce the token scopes."""

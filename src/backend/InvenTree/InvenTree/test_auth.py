@@ -51,57 +51,76 @@ class TestSsoGroupSync(TransactionTestCase):
     def test_group_added_to_user(self):
         """Check that a new SSO group is added to the user."""
         user: User = self.sociallogin.account.user
+        assert user is not None
         self.assertEqual(user.groups.count(), 0)
         sso.ensure_sso_groups(None, self.sociallogin)
         self.assertEqual(user.groups.count(), 1)
-        self.assertEqual(user.groups.first().name, 'inventree_group')
+        group = user.groups.first()
+        assert group is not None
+        self.assertEqual(group.name, 'inventree_group')
 
     def test_group_already_exists(self):
         """Check that existing SSO group is not modified."""
         user: User = self.sociallogin.account.user
+        assert user is not None
         user.groups.add(self.group)
         self.assertEqual(user.groups.count(), 1)
-        self.assertEqual(user.groups.first().name, 'inventree_group')
+        group = user.groups.first()
+        assert group is not None
+        self.assertEqual(group.name, 'inventree_group')
         sso.ensure_sso_groups(None, self.sociallogin)
         self.assertEqual(user.groups.count(), 1)
-        self.assertEqual(user.groups.first().name, 'inventree_group')
+        group = user.groups.first()
+        assert group is not None
+        self.assertEqual(group.name, 'inventree_group')
 
     @override_settings(SSO_REMOVE_GROUPS=True)
     def test_remove_non_sso_group(self):
         """Check that any group not provided by IDP is removed."""
         user: User = self.sociallogin.account.user
+        assert user is not None
         # group must be saved to database first
         group = Group(name='local_group')
         group.save()
         user.groups.add(group)
         self.assertEqual(user.groups.count(), 1)
-        self.assertEqual(user.groups.first().name, 'local_group')
+        user_group = user.groups.first()
+        assert user_group is not None
+        self.assertEqual(user_group.name, 'local_group')
         sso.ensure_sso_groups(None, self.sociallogin)
         self.assertEqual(user.groups.count(), 1)
-        self.assertEqual(user.groups.first().name, 'inventree_group')
+        user_group = user.groups.first()
+        assert user_group is not None
+        self.assertEqual(user_group.name, 'inventree_group')
 
     def test_override_default_group_with_sso_group(self):
         """The default group should be overridden if SSO groups are available."""
         user: User = self.sociallogin.account.user
+        assert user is not None
         self.assertEqual(user.groups.count(), 0)
         Group(id=42, name='default_group').save()
         InvenTreeSetting.set_setting('SIGNUP_GROUP', 42)
         sso.ensure_sso_groups(None, self.sociallogin)
         MockRegistrationMixin().save_user(None, user, None)
         self.assertEqual(user.groups.count(), 1)
-        self.assertEqual(user.groups.first().name, 'inventree_group')
+        group = user.groups.first()
+        assert group is not None
+        self.assertEqual(group.name, 'inventree_group')
 
     def test_default_group_without_sso_group(self):
         """If no SSO group is specified, the default group should be applied."""
         self.sociallogin.account.extra_data = {}
         user: User = self.sociallogin.account.user
+        assert user is not None
         self.assertEqual(user.groups.count(), 0)
         Group(id=42, name='default_group').save()
         InvenTreeSetting.set_setting('SIGNUP_GROUP', 42)
         sso.ensure_sso_groups(None, self.sociallogin)
         MockRegistrationMixin().save_user(None, user, None)
         self.assertEqual(user.groups.count(), 1)
-        self.assertEqual(user.groups.first().name, 'default_group')
+        group = user.groups.first()
+        assert group is not None
+        self.assertEqual(group.name, 'default_group')
 
     @override_settings(SSO_REMOVE_GROUPS=True)
     def test_remove_groups_overrides_default_group(self):
@@ -220,6 +239,86 @@ class TestAuth(InvenTreeAPITestCase):
             {'username': self.username, 'password': self.password},
             expected_code=409,
         )
+
+    def test_login_invalid_credentials(self):
+        """Invalid credentials at the login endpoint are rejected with a 400 (never a server error).
+
+        Regression test: a misconfigured authentication backend (one which accepts any
+        credentials in its signature) caused failed logins to raise a TypeError.
+        """
+        User.objects.create_user(
+            username='inactive-user', password='inactive-pass', is_active=False
+        )
+
+        self.logout()
+
+        mismatch = 'The username and/or password you specified are not correct'
+
+        for username, password, expected_code in [
+            (self.username, 'wrong-password', 400),
+            ('no-such-user', 'any-password', 400),
+            ('inactive-user', 'wrong-password', 400),
+            # Correct password for an inactive account: allauth refuses the login
+            ('inactive-user', 'inactive-pass', 401),
+        ]:
+            with self.subTest(username=username, password=password):
+                response = self.post(
+                    self.login_url,
+                    {'username': username, 'password': password},
+                    expected_code=expected_code,
+                )
+
+                if expected_code == 400:
+                    self.assertIn(mismatch, str(response.json()))
+                else:
+                    self.assertFalse(response.json()['meta']['is_authenticated'])
+
+                self.get(reverse('api-user-me'), expected_code=401)
+
+        # The valid credentials still work afterwards
+        self.post(
+            self.login_url,
+            {'username': self.username, 'password': self.password},
+            expected_code=200,
+        )
+
+    def test_backends_reject_password_credentials(self):
+        """Every configured backend which accepts username/password fails cleanly on bad input.
+
+        django.contrib.auth.authenticate() calls each backend whose authenticate()
+        signature accepts the supplied credentials. A backend which accepts them (e.g.
+        via **kwargs) but cannot handle them raises an exception, which turns every
+        failed login into a server error. Each such backend must return None instead.
+        """
+        import inspect
+
+        from django.contrib.auth import get_backends
+
+        credentials = {'username': self.username, 'password': 'wrong-password'}
+        checked = 0
+
+        for backend in get_backends():
+            name = f'{type(backend).__module__}.{type(backend).__name__}'
+
+            try:
+                inspect.signature(backend.authenticate).bind(None, **credentials)
+            except TypeError:
+                # Django skips this backend for username/password logins
+                continue
+
+            with self.subTest(backend=name):
+                try:
+                    result = backend.authenticate(None, **credentials)
+                except Exception as exc:
+                    self.fail(
+                        f'{name}.authenticate() raised {type(exc).__name__} for '
+                        f'invalid username/password credentials: {exc}'
+                    )
+                self.assertIsNone(result)
+                checked += 1
+
+        # At least the standard ModelBackend must have been checked
+        self.assertGreater(checked, 0)
 
     def email_args(self, user=None, email=None):
         """Generate registration arguments."""
