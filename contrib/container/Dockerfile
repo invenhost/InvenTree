@@ -84,7 +84,7 @@ RUN rm -rf /usr/lib/python3/dist-packages/numpy \
 EXPOSE 8000
 
 # Fix invoke command path for InvenTree environment check
-RUN python -m pip install --no-cache-dir -U invoke
+RUN python -m pip install --no-cache-dir -U invoke --only-binary :all:
 
 RUN mkdir -p ${INVENTREE_HOME}
 WORKDIR ${INVENTREE_HOME}
