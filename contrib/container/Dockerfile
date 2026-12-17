@@ -62,11 +62,11 @@ LABEL org.opencontainers.image.vendor="inventree" \
 
 # Install basic system level packages
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    git gettext libldap2 wget curl ssh \
+    git gettext curl ssh \
     # Weasyprint requirements : https://doc.courtbouillon.org/weasyprint/stable/first_steps.html#alpine-3-12
     weasyprint libpango-1.0-0 libcairo2 poppler-utils \
     # Database client libraries
-    postgresql-client mariadb-client \
+    postgresql-client \
     # font support
     fontconfig fonts-freefont-ttf fonts-terminus fonts-noto-core fonts-noto-cjk \
     # Cleanup
@@ -107,8 +107,7 @@ COPY tasks.py ${INVENTREE_HOME}/tasks.py
 # Install backend build dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config build-essential \
-    libldap2-dev libsasl2-dev libssl-dev \
-    libmariadb-dev \
+    libssl-dev \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
