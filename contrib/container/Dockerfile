@@ -12,6 +12,9 @@
 # Base image last bumped 2026-11-01
 FROM python:3.14.10-slim-trixie@sha256:3cabfd7d7aaf394e6040e79fa1eec6ca1c52b74ed9188650472695d9a9326999 AS inventree_base
 
+# Safer base image - DHI
+FROM dhi.io/python:3.14.11-debian13@sha256:a6e267f2d070e35b7d0d1d7eab3c59452269c2793becbbfffef9e6f0f843d414 AS inventree_base
+
 # Build arguments for this image
 ARG commit_tag=""
 ARG commit_hash=""
