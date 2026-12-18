@@ -53,6 +53,7 @@ ENV INVENTREE_WEB_PORT=8000
 # Install basic system level packages
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git gettext curl openssh-client \
+    gzip tar \
     # Native libraries for the weasyprint python package (installed from requirements.txt) instead of weasyprint:
     # https://doc.courtbouillon.org/weasyprint/stable/first_steps.html#debian-11
     libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 \
