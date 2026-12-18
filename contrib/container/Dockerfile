@@ -12,6 +12,9 @@
 # Base image last bumped 2026-12-04
 FROM python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS inventree_base
 
+# Safer base image - DHI
+FROM dhi.io/python:3.14.11-debian13-dev@sha256:9394474e1c84f65d0db8675e1e219312efc6c4ea444869ed44b1bd86f2cb9620 AS inventree_base
+
 # Build arguments for this image
 ARG data_dir="data"
 ARG NODE_VERSION=24
@@ -49,13 +52,14 @@ ENV INVENTREE_WEB_PORT=8000
 
 # Install basic system level packages
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    git gettext libldap2 wget curl openssh-client \
+    git gettext curl openssh-client \
+    gzip tar \
     # Native libraries for the weasyprint python package (installed from requirements.txt) instead of weasyprint:
     # https://doc.courtbouillon.org/weasyprint/stable/first_steps.html#debian-11
     libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 \
     libcairo2 poppler-utils \
     # Database client libraries
-    postgresql-client mariadb-client \
+    postgresql-client \
     # font support
     fontconfig fonts-freefont-ttf fonts-terminus fonts-noto-core fonts-noto-cjk \
     # Cleanup
@@ -65,7 +69,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 EXPOSE 8000
 
 # Fix invoke command path for InvenTree environment check
-RUN python -m pip install --no-cache-dir -U pip invoke
+RUN python -m pip install --no-cache-dir -U pip invoke --only-binary :all:
 
 RUN mkdir -p ${INVENTREE_HOME}
 WORKDIR ${INVENTREE_HOME}
@@ -103,8 +107,7 @@ FROM node_stage AS builder_stage
 # Install backend build dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config build-essential \
-    libldap2-dev libsasl2-dev libssl-dev \
-    libmariadb-dev \
+    libssl-dev \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
