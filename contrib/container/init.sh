@@ -5,7 +5,7 @@ set -e
 
 # Required to suppress some git errors further down the line
 if command -v git &> /dev/null; then
-    git config --global --add safe.directory /home/***
+    git config --global --add safe.directory "$INVENTREE_HOME"
 fi
 
 # Create required directory structure (if it does not already exist)
