@@ -11,23 +11,23 @@ fi
 # Create required directory structure (if it does not already exist)
 if [[ ! -d "$INVENTREE_STATIC_ROOT" ]]; then
     echo "INFO: Creating directory $INVENTREE_STATIC_ROOT"
-    mkdir -p $INVENTREE_STATIC_ROOT
+    mkdir -p "$INVENTREE_STATIC_ROOT"
 fi
 
 if [[ ! -d "$INVENTREE_MEDIA_ROOT" ]]; then
     echo "INFO: Creating directory $INVENTREE_MEDIA_ROOT"
-    mkdir -p $INVENTREE_MEDIA_ROOT
+    mkdir -p "$INVENTREE_MEDIA_ROOT"
 fi
 
 if [[ ! -d "$INVENTREE_BACKUP_DIR" ]]; then
     echo "INFO: Creating directory $INVENTREE_BACKUP_DIR"
-    mkdir -p $INVENTREE_BACKUP_DIR
+    mkdir -p "$INVENTREE_BACKUP_DIR"
 fi
 
 # Check if "config.yaml" has been copied into the correct location
 if [[ ! -f "$INVENTREE_CONFIG_FILE" ]]; then
     echo "INFO: Copying config file from $INVENTREE_BACKEND_DIR/InvenTree/config_template.yml to $INVENTREE_CONFIG_FILE"
-    cp $INVENTREE_BACKEND_DIR/InvenTree/config_template.yaml $INVENTREE_CONFIG_FILE
+    cp "$INVENTREE_BACKEND_DIR/InvenTree/config_template.yaml" "$INVENTREE_CONFIG_FILE"
 fi
 
 # Setup a python virtual environment
