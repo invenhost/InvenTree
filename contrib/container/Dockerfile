@@ -13,7 +13,7 @@
 FROM python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS inventree_base
 
 # Safer base image - DHI
-FROM dhi.io/python:3.14.11-debian13@sha256:a6e267f2d070e35b7d0d1d7eab3c59452269c2793becbbfffef9e6f0f843d414 AS inventree_base
+FROM dhi.io/python:3.14.11-debian13-dev@sha256:9394474e1c84f65d0db8675e1e219312efc6c4ea444869ed44b1bd86f2cb9620 AS inventree_base
 
 # Build arguments for this image
 ARG data_dir="data"
